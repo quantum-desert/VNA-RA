@@ -55,4 +55,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 #: Data folder. The MATLAB app wrote to ``../VNA_data`` relative to the app folder.
 DEFAULT_DATA_DIR = PROJECT_ROOT.parent / "VNA_data"
 
+#: Application log (rotated at 2 MB, 3 old copies kept).
+LOG_FILE = PROJECT_ROOT / "logs" / "vna_ra.log"
+
 STARTUP_WARNING = "Check for Windows auto-update BEFORE starting collection!"

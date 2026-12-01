@@ -213,6 +213,17 @@ class ZNB:
         self.write(f"SENS{ch}:SWE:POIN {int(points)}")
         if rbw_hz is not None and rbw_hz == rbw_hz and rbw_hz > 0:  # skip None/NaN/<=0
             self.write(f"SENS{ch}:BAND {rbw_hz:.12g}")
+        # A single-sweep trigger runs SWE:COUN sweeps before *OPC completes. If the
+        # front panel left this at e.g. 10, every "sweep" took 10x as long.
+        self.write(f"SENS{ch}:SWE:COUN 1")
+
+    def sweep_time_s(self) -> float | None:
+        """The analyzer's estimate of one sweep's duration (s), or ``None`` if unavailable."""
+        try:
+            return float(self.query(f"SENS{self.channel}:SWE:TIME?"))
+        except Exception as exc:
+            log.debug("Could not read the sweep time: %s", exc)
+            return None
 
     def set_power(self, dbm: float) -> None:
         self.write(f"SOUR{self.channel}:POW {dbm:.12g}")

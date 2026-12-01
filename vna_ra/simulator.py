@@ -44,6 +44,8 @@ class SimulatedZNB:
         self.points = 201
         self.bandwidth_hz = 1000.0
         self.power_dbm = -10.0
+        #: Sweeps run per single-sweep trigger (``SENS:SWE:COUN``).
+        self.sweep_count = 1
         self.continuous = True
         self.data_format = "ASC"
 
@@ -133,12 +135,14 @@ class SimulatedZNB:
             self.points = int(float(m.group(1)))
         elif m := re.fullmatch(r"SENS\d*:BAND\s+" + _NUM, u):
             self.bandwidth_hz = float(m.group(1))
+        elif m := re.fullmatch(r"SENS\d*:SWE:COUN\s+" + _NUM, u):
+            self.sweep_count = max(1, int(float(m.group(1))))
         elif m := re.fullmatch(r"SOUR\d*:POW\s+" + _NUM, u):
             self.power_dbm = float(m.group(1))
         elif m := re.fullmatch(r"INIT\d*:CONT\s+(ON|OFF|1|0)", u):
             self.continuous = m.group(1) in ("ON", "1")
         elif re.fullmatch(r"INIT\d*(:IMM)?", u):
-            self._sweep_end = self.clock() + self.sweep_time_s
+            self._sweep_end = self.clock() + self.sweep_time_s * self.sweep_count
         elif u == "*OPC":
             self._opc_pending = True
         elif u == "*CLS":
@@ -175,6 +179,8 @@ class SimulatedZNB:
             return str(self.ports)
         if re.fullmatch(r"CALC\d*:PAR(?:AMETER)?:CAT(?:ALOG)?\?", u):
             return "'" + ",".join(f"{n},{p}" for n, p in self.traces.items()) + "'"
+        if re.fullmatch(r"SENS\d*:SWE:TIME\?", u):
+            return f"{self.sweep_time_s:.6g}"
         if u == "*OPC?":
             if not self.sweep_done:
                 raise TransportTimeout("Simulated *OPC? timeout (sweep still running)")

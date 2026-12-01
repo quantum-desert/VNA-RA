@@ -42,6 +42,9 @@ QLabel#cardTitle {{
     font-size: 8.5pt;
     font-weight: 600;
 }}
+QWidget#sectionHeader {{ background: transparent; }}
+QWidget#sectionHeader:hover QLabel#cardTitle, QWidget#sectionHeader:hover QLabel#sectionArrow {{ color: {TEXT}; }}
+QLabel#sectionArrow {{ color: {MUTED}; font-size: 11pt; }}
 QLabel#appTitle {{ font-size: 16pt; font-weight: 700; }}
 QLabel#appSubtitle {{ color: {MUTED}; }}
 QLabel#metricValue {{ font-size: 15pt; font-weight: 600; }}

@@ -164,7 +164,7 @@ def test_split_sweep_messages(vna, tmp_path, clock, wallclock):
     run_to_end(ctrl, clock)
     assert rec.messages == [["Sweep 1", "Window start: 60.000000 MHz",
                              "Window stop: 67.000000 MHz", "Window size: 7.000000 MHz",
-                             "Measuring: S21"]]
+                             "Sweep time: 0.11 s", "Measuring: S21"]]
 
 
 # ------------------------------------------------------------------ timed mode
@@ -180,7 +180,7 @@ def test_timed_run_repeats_until_runtime(vna, tmp_path, clock, wallclock):
     assert len(list((tmp_path / "data").glob("*.csv"))) == n
     assert all((r.start_hz, r.stop_hz) == (60e6, 67e6) for r in rec.saved)
     assert rec.messages[0] == ["Sweep 1", "Start: 60.000000 MHz", "Stop: 67.000000 MHz",
-                               "Measuring: S21"]
+                               "Sweep time: 0.11 s", "Measuring: S21"]
     assert rec.statuses[-1].percent == 100
     assert ctrl.elapsed_s >= 10
     hist = ctrl.history
@@ -329,3 +329,16 @@ def test_param_beyond_port_count_stops_run(clock, tmp_path, wallclock):
 def test_s_param_validation(params, msg):
     with pytest.raises(ValueError, match=msg):
         SweepSettings(60e6, 67e6, 11, s_params=params).validate()
+
+
+def test_front_panel_sweep_count_is_reset_to_one(sim, vna, tmp_path, clock, wallclock):
+    # Regression: the ZNB was left at SWE:COUN 10, so one trigger ran 10 sweeps
+    # (~9 min at 10000 points) before *OPC and nothing was saved meanwhile.
+    sim.sweep_count = 10
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, split_sweep=True, window_hz=7e6)
+    ctrl.start()
+    ctrl.tick()  # START_SWEEP
+    assert sim.sweep_count == 1
+    clock.advance(0.2)  # longer than one 0.11 s sweep, far shorter than ten
+    ctrl.tick()
+    assert ctrl.state is State.READ_SAVE

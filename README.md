@@ -11,7 +11,8 @@ temperatures are plotted live.
 
 | Command              | What it does                                                    |
 |----------------------|-----------------------------------------------------------------|
-| `vna.bat`            | Starts the GUI for the real instrument                          |
+| `vna.bat`            | Starts the GUI for the real instrument (no console window)      |
+| `vna.bat console`    | Same, but attached to a console that shows the log live         |
 | `vna.bat sim`        | Starts the GUI with the built-in ZNB simulator (no hardware)    |
 | `vna.bat test`       | Runs the test-suite (extra arguments go to pytest)              |
 | `run_tests.bat`      | Same as `vna.bat test`; keeps the window open if double-clicked |
@@ -22,7 +23,8 @@ The first run creates a virtual environment in `.venv` with Python 3.10 or newer
 requirements file is installed again whenever it changes.
 
 Any other options go to the app, for example `vna.bat --resource "USB0::0x0AAD::0x01A0::102106::INSTR" --data-dir D:\VNA_data`.
-Run `vna.bat --help` to list them all.
+Run `vna.bat --help` to list them all. The app logs to `logsna_ra.log` (rotated at 2 MB); look there first
+if something goes wrong.
 
 ### VISA
 
@@ -53,6 +55,11 @@ button lists the instruments it can see.
 
 Double-click a file under *Collected files* to plot it again; its own S-parameters get the panels. *Messages* shows
 the current sweep and an activity log.
+
+The **VNA sweep** plots and the **Flange temperatures** plot share one area, and only one is open at a time. Click a
+header (or press **Ctrl+1** / **Ctrl+2**) to switch; clicking the open header collapses it and opens the other. A
+collapsed section keeps a one-line summary in its header (the latest sweep, or the four latest temperatures). Sweeps
+and temperature polling keep running whichever one is open.
 
 ### Flange temperatures
 
@@ -132,4 +139,8 @@ tests/             pytest suite (pytest-qt for the GUI, runs headless)
   `SOUR2:POW`. Otherwise the instrument setting is left alone.
 * **Progress.** The bar shows 100 % only when a run finishes, not after a manual stop. In split-sweep mode,
   progress counts completed windows.
+* **Remembered settings.** The sidebar (instrument, sweep, S-parameters, data folder, Bluefors URL) is
+  saved when you press Start or close the app, and restored next time, in
+  `%APPDATA%\VNA-RA\VNA-RA.ini`. Delete that file to go back to the defaults. `--resource` and
+  `--data-dir` on the command line override the saved values.
 * **Simulator.** A simulator mode lets you try the app without the instrument.

@@ -11,12 +11,12 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton,
+                               QVBoxLayout,
                                QWidget)
 
 from .. import config
 from ..bluefors import BlueforsClient
 from . import theme
-from .widgets import Card
 
 log = logging.getLogger(__name__)
 
@@ -81,12 +81,15 @@ class TemperatureMonitor(QObject):
         self.reading.emit(time.time(), temps)
 
 
-class TemperaturePanel(Card):
+class TemperaturePanel(QWidget):
     """Temperature of each flange vs. time, all on one plot.
 
     Channels can be shown/hidden, the Y axis switched between log and linear,
     and its range set anywhere from 1 mK to 310 K (or left on auto).
     """
+
+    #: Emitted after new readings arrive or the history is cleared.
+    updated = Signal()
 
     _start_requested = Signal()
     _stop_requested = Signal()
@@ -97,7 +100,10 @@ class TemperaturePanel(Card):
                  poll_s: float = config.TEMPERATURE_POLL_S,
                  labels: dict[int, str] = config.FLANGE_LABELS,
                  parent: QWidget | None = None):
-        super().__init__("Flange temperatures", parent)
+        super().__init__(parent)
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(8)
         self.labels = dict(labels)
         self.times: list[float] = []
         self.values: dict[int, list[float]] = {ch: [] for ch in self.labels}
@@ -218,6 +224,7 @@ class TemperaturePanel(Card):
         self.latest = {ch: v[-1] for ch, v in self.values.items()}
         self._redraw()
         self._update_check_labels()
+        self.updated.emit()
 
     def clear(self) -> None:
         self.times.clear()
@@ -226,6 +233,14 @@ class TemperaturePanel(Card):
         self.latest = {}
         self._redraw()
         self._update_check_labels()
+        self.updated.emit()
+
+    def summary(self) -> str:
+        """One-line latest readings, e.g. ``50K flange 44.3 K · MXC 11.83 mK``."""
+        if not self.latest:
+            return "No readings yet"
+        return "  ·  ".join(f"{self.labels[ch]} {format_temperature(self.latest.get(ch, math.nan))}"
+                            for ch in self.labels)
 
     def _redraw(self) -> None:
         x = np.asarray(self.times, dtype=float)

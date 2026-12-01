@@ -2,8 +2,9 @@
 rem ===========================================================================
 rem  VNA-RA launcher
 rem
-rem    vna.bat               start the GUI (real instrument)
+rem    vna.bat               start the GUI (no console window; log in logs\vna_ra.log)
 rem    vna.bat sim           start the GUI with the built-in instrument simulator
+rem    vna.bat console       start the GUI attached to this console (shows the log live)
 rem    vna.bat test [args]   run the test-suite (extra args are passed to pytest)
 rem    vna.bat setup         only create the venv / install dependencies
 rem
@@ -40,7 +41,20 @@ rem ---- dispatch --------------------------------------------------------------
 if /i "%~1"=="setup" goto :do_setup
 if /i "%~1"=="test" goto :do_test
 if /i "%~1"=="sim" goto :do_sim
+if /i "%~1"=="console" goto :do_console
+if /i "%~1"=="--help" goto :do_console_all
+if /i "%~1"=="-h" goto :do_console_all
+if /i "%~1"=="--version" goto :do_console_all
+rem pythonw: no console window, just the app (with its own taskbar icon).
+start "" "%VENV_DIR%\Scripts\pythonw.exe" -m vna_ra %*
+exit /b 0
+
+:do_console_all
 "%VENV_PY%" -m vna_ra %*
+exit /b %errorlevel%
+
+:do_console
+"%VENV_PY%" -m vna_ra %2 %3 %4 %5 %6 %7 %8 %9
 exit /b %errorlevel%
 
 :do_setup
@@ -52,8 +66,8 @@ exit /b 0
 exit /b %errorlevel%
 
 :do_sim
-"%VENV_PY%" -m vna_ra --simulate %2 %3 %4 %5 %6 %7 %8 %9
-exit /b %errorlevel%
+start "" "%VENV_DIR%\Scripts\pythonw.exe" -m vna_ra --simulate %2 %3 %4 %5 %6 %7 %8 %9
+exit /b 0
 
 
 rem ===========================================================================

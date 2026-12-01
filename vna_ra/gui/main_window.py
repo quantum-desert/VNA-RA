@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Callable
 
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -21,7 +21,8 @@ from ..controller import MAX_S_PARAMS, RunStatus, SavedSweep, SweepController, S
 from ..data import read_trace_csv
 from ..instrument import CompletionMode, PyVisaTransport, Transport, ZNB, list_resources
 from ..simulator import SimulatedBluefors, SimulatedZNB
-from . import theme
+from . import persist, theme
+from .accordion import Accordion
 from .sparams import SParamPanels, SParamSelector
 from .temperature import TemperaturePanel
 from .widgets import Card, Lamp, Metric, number_box
@@ -65,13 +66,20 @@ class QtLogHandler(logging.Handler):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, *, simulate: bool = False, resource: str = config.DEFAULT_RESOURCE,
-                 data_dir: Path | str = config.DEFAULT_DATA_DIR,
+    def __init__(self, *, simulate: bool = False, resource: str | None = None,
+                 data_dir: Path | str | None = None,
                  transport_factory: TransportFactory = default_transport_factory,
                  bluefors_factory: BlueforsFactory = default_bluefors_factory,
                  monitor_temperatures: bool = True,
-                 temperature_poll_s: float = config.TEMPERATURE_POLL_S):
+                 temperature_poll_s: float = config.TEMPERATURE_POLL_S,
+                 settings: QSettings | None = None):
+        """``resource`` / ``data_dir`` given explicitly override the saved values.
+
+        ``settings``: where the sidebar settings are remembered between sessions
+        (``None`` = not remembered, e.g. in tests).
+        """
         super().__init__()
+        self.settings = settings
         self.transport_factory = transport_factory
         self.bluefors_factory = bluefors_factory
         self._temperature_poll_s = temperature_poll_s
@@ -90,8 +98,16 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 760)
 
         theme.configure_pyqtgraph()
-        self._build_ui(simulate, resource, Path(data_dir))
+        self._build_ui(simulate, resource or config.DEFAULT_RESOURCE,
+                       Path(data_dir or config.DEFAULT_DATA_DIR))
         self._install_log_handler()
+        if settings is not None:
+            skip = {k for k, given in (("instrument/resource", resource),
+                                       ("data/dir", data_dir)) if given is not None}
+            persist.restore(self, settings, skip)
+            self.panels.set_params(self.sparam_selector.selected())
+            self._bf_source = (self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL,
+                               simulate)
         self._update_controls()
         if monitor_temperatures:
             self.temperature_panel.start_monitoring()
@@ -290,16 +306,31 @@ class MainWindow(QMainWindow):
         lay.addWidget(status)
 
         # --- S-parameter panels ---------------------------------------------
-        sparam_card = Card("S-parameters")
-        self.sparam_title = QLabel("No data yet", objectName="metricLabel")
+        sweep_body = QWidget()
+        sweep_lay = QVBoxLayout(sweep_body)
+        sweep_lay.setContentsMargins(0, 0, 0, 0)
+        sweep_lay.setSpacing(8)
+        self.sparam_title = QLabel("", objectName="metricLabel")
         self.panels = SParamPanels()
         self.panels.set_params(self.sparam_selector.selected())
-        sparam_card.body.addWidget(self.sparam_title)
-        sparam_card.body.addWidget(self.panels, 1)
+        sweep_lay.addWidget(self.sparam_title)
+        sweep_lay.addWidget(self.panels, 1)
 
         # --- temperatures ----------------------------------------------------
         self.temperature_panel = TemperaturePanel(
             lambda: self.bluefors_factory(*self._bf_source), poll_s=self._temperature_poll_s)
+
+        # Only one of the two is expanded at a time; the other shrinks to its header.
+        self.views = Accordion()
+        self.sweep_section = self.views.add_section("VNA sweep  (Ctrl+1)", sweep_body)
+        self.temperature_section = self.views.add_section(
+            "Flange temperatures  (Ctrl+2)", self.temperature_panel)
+        self.temperature_panel.updated.connect(
+            lambda: self.temperature_section.set_summary(self.temperature_panel.summary()))
+        self.temperature_section.set_summary(self.temperature_panel.summary())
+        self._set_sparam_title("No data yet")
+        for key, index in (("Ctrl+1", 0), ("Ctrl+2", 1)):
+            QShortcut(QKeySequence(key), self, activated=lambda i=index: self.views.set_current(i))
 
         # --- bottom row: files / data collected / messages -------------------
         files_card = Card("Collected files")
@@ -351,10 +382,9 @@ class MainWindow(QMainWindow):
         bottom.setChildrenCollapsible(False)
 
         vsplit = QSplitter(Qt.Vertical)
-        vsplit.addWidget(sparam_card)
-        vsplit.addWidget(self.temperature_panel)
+        vsplit.addWidget(self.views)
         vsplit.addWidget(bottom)
-        for i, stretch in enumerate((5, 3, 3)):
+        for i, stretch in enumerate((5, 2)):
             vsplit.setStretchFactor(i, stretch)
         vsplit.setChildrenCollapsible(False)
         lay.addWidget(vsplit, 1)
@@ -418,6 +448,10 @@ class MainWindow(QMainWindow):
             power_dbm=self.power_box.value() if self.power_check.isChecked() else None,
             s_params=tuple(self.sparam_selector.selected()),
         )
+
+    def _set_sparam_title(self, text: str) -> None:
+        self.sparam_title.setText(text)
+        self.sweep_section.set_summary(text)
 
     def _on_sparams_changed(self, params: list[str]) -> None:
         if not self.is_running:
@@ -504,6 +538,7 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             self._warn("Invalid sweep settings", str(exc))
             return
+        self.save_settings()  # so a crash mid-run doesn't lose them
         data_dir = Path(self.data_dir_edit.text().strip() or config.DEFAULT_DATA_DIR)
         bluefors = (self.bluefors_factory(*self._bf_source)
                     if self.bluefors_check.isChecked() else None)
@@ -555,8 +590,9 @@ class MainWindow(QMainWindow):
 
     def _on_sweep_saved(self, result: SavedSweep) -> None:
         self.panels.show_sweep(result.data.freq_hz, result.data.s)
-        self.sparam_title.setText(f"Live · sweep {result.sweep_index} · "
-                                  f"{result.start_hz / 1e6:.6f} – {result.stop_hz / 1e6:.6f} MHz")
+        self._set_sparam_title(
+            f"Live · sweep {result.sweep_index} · {', '.join(result.data.params)} · "
+            f"{result.start_hz / 1e6:.6f} – {result.stop_hz / 1e6:.6f} MHz")
         self._history_x.append(result.elapsed_hr)
         self._history_y.append(result.total_mb)
         self.size_curve.setData(self._history_x, self._history_y)
@@ -613,7 +649,7 @@ class MainWindow(QMainWindow):
         if not self.is_running:  # during a run keep the live panel layout
             self.panels.set_params(loaded.params)
         self.panels.show_sweep(loaded.freq_hz, loaded.data.s)
-        self.sparam_title.setText(f"File · {path.name} · {', '.join(loaded.params)}")
+        self._set_sparam_title(f"File · {path.name} · {', '.join(loaded.params)}")
 
     # ================================================================== misc
     def _warn(self, title: str, text: str) -> None:
@@ -625,8 +661,13 @@ class MainWindow(QMainWindow):
         box.addButton("OK, I checked", QMessageBox.AcceptRole)
         box.exec()
 
+    def save_settings(self) -> None:
+        if self.settings is not None:
+            persist.save(self, self.settings)
+
     def shutdown(self, timeout_ms: int = 120_000) -> None:
-        """Stop any run, wait for the worker thread and release the instrument."""
+        """Save settings, stop any run, wait for the worker thread and release the instrument."""
+        self.save_settings()
         if self._worker is not None:
             self._worker.request_stop()
         if self._thread is not None:

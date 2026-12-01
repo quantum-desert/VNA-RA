@@ -9,6 +9,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
+from vna_ra import config  # noqa: E402
 from vna_ra.controller import SweepSettings  # noqa: E402
 from vna_ra.data import SweepMetadata, TraceData, read_trace_csv, write_trace_csv  # noqa: E402
 from vna_ra.gui.main_window import MainWindow  # noqa: E402
@@ -394,3 +395,155 @@ def test_temperature_nonpositive_values_become_gaps(window):
 def test_format_temperature(kelvin, text):
     from vna_ra.gui.temperature import format_temperature
     assert format_temperature(kelvin) == text
+
+
+# ------------------------------------------------------------------ collapse / expand
+def expanded(window):
+    return [s.is_expanded() for s in (window.sweep_section, window.temperature_section)]
+
+
+def test_sweep_view_expanded_by_default(window):
+    assert expanded(window) == [True, False]
+    assert window.panels.isVisibleTo(window)
+    assert not window.temperature_panel.isVisibleTo(window)
+    assert window.temperature_section.header.arrow.text() == "▸"
+
+
+def test_clicking_collapsed_header_swaps_views(qtbot, window):
+    qtbot.mouseClick(window.temperature_section.header, Qt.LeftButton)
+    assert expanded(window) == [False, True]
+    assert window.temperature_panel.isVisibleTo(window)
+    assert not window.panels.isVisibleTo(window)
+    qtbot.mouseClick(window.sweep_section.header, Qt.LeftButton)
+    assert expanded(window) == [True, False]
+
+
+def test_clicking_expanded_header_collapses_it(qtbot, window):
+    qtbot.mouseClick(window.sweep_section.header, Qt.LeftButton)
+    assert expanded(window) == [False, True]  # the other one opens: never both, never none
+    qtbot.mouseClick(window.temperature_section.header, Qt.LeftButton)
+    assert expanded(window) == [True, False]
+
+
+def test_keyboard_shortcuts(qtbot, window):
+    window.activateWindow()
+    qtbot.keyClick(window, Qt.Key_2, Qt.ControlModifier)
+    assert expanded(window) == [False, True]
+    qtbot.keyClick(window, Qt.Key_1, Qt.ControlModifier)
+    assert expanded(window) == [True, False]
+
+
+def test_collapsed_headers_show_summaries(qtbot, window):
+    temp_summary = window.temperature_section.header.summary
+    assert temp_summary.text() == "No readings yet"
+    window.temperature_panel.add_reading(1.0, {1: 44.3, 2: 3.2, 5: 0.85, 6: 0.0118})
+    assert "MXC 11.80 mK" in temp_summary.text()
+    assert "50K flange 44.300 K" in temp_summary.text()
+    # Expanded headers carry no summary; the collapsed sweep header shows the sweep title.
+    window.views.set_current(1)
+    assert temp_summary.text() == ""
+    assert window.sweep_section.header.summary.text() == "No data yet"
+
+
+def test_run_continues_while_sweep_view_collapsed(qtbot, window, tmp_path):
+    connect(qtbot, window)
+    window.views.set_current(1)
+    window.split_check.setChecked(True)
+    window.window_box.setValue(3.5)
+    qtbot.mouseClick(window.start_button, Qt.LeftButton)
+    wait_until_idle(qtbot, window)
+    assert len(list((tmp_path / "VNA_data").glob("*.csv"))) == 2
+    assert window.sweep_section.header.summary.text().startswith("Live · sweep 2 · S21")
+    window.views.set_current(0)
+    assert len(window.panels.curves["S21"].xData) == 51
+
+
+def test_accordion_with_three_sections(qtbot):
+    from PySide6.QtWidgets import QLabel
+
+    from vna_ra.gui.accordion import Accordion
+
+    acc = Accordion()
+    qtbot.addWidget(acc)
+    secs = [acc.add_section(f"S{i}", QLabel(str(i))) for i in range(3)]
+    changes = []
+    acc.current_changed.connect(changes.append)
+    assert acc.current() == 0 and [s.is_expanded() for s in secs] == [True, False, False]
+    qtbot.mouseClick(secs[2].header, Qt.LeftButton)
+    assert [s.is_expanded() for s in secs] == [False, False, True]
+    qtbot.mouseClick(secs[2].header, Qt.LeftButton)  # collapse -> next (wraps to 0)
+    assert acc.current() == 0
+    assert changes == [2, 0]
+    with pytest.raises(IndexError):
+        acc.set_current(3)
+
+
+# ------------------------------------------------------------------ remembered settings
+def _ini(tmp_path):
+    from PySide6.QtCore import QSettings
+    return QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
+
+
+def _open(qtbot, tmp_path, **kw):
+    w = MainWindow(simulate=True, transport_factory=Factory(), monitor_temperatures=False,
+                   settings=_ini(tmp_path), **kw)
+    qtbot.addWidget(w)
+    return w
+
+
+def test_settings_survive_restart(qtbot, tmp_path, warnings):
+    w = _open(qtbot, tmp_path)
+    w.start_box.setValue(55.5)
+    w.stop_box.setValue(71.25)
+    w.rbw_box.setValue(200)
+    w.points_box.setValue(10000)
+    w.runtime_box.setValue(0.2)
+    w.power_check.setChecked(True)
+    w.power_box.setValue(-25)
+    w.split_check.setChecked(True)
+    w.window_box.setValue(0.5)
+    w.sparam_selector.set_selected(["S21", "S11"])
+    w.completion_combo.setCurrentIndex(1)
+    w.resource_combo.setCurrentText("TCPIP::10.0.0.5::INSTR")
+    w.data_dir_edit.setText(str(tmp_path / "elsewhere"))
+    w.bluefors_check.setChecked(False)
+    w.bluefors_edit.setText("http://10.1.1.1:5001")
+    w.close()  # closeEvent -> shutdown -> save
+
+    w2 = _open(qtbot, tmp_path)
+    s = w2.settings_from_ui()
+    assert (s.start_hz, s.stop_hz, s.rbw_hz, s.points) == (55.5e6, 71.25e6, 200, 10000)
+    assert s.runtime_hr == 0.2 and s.power_dbm == -25
+    assert s.split_sweep and s.window_hz == 0.5e6
+    assert s.s_params == ("S21", "S11")
+    assert w2.completion_combo.currentIndex() == 1
+    assert w2.resource_combo.currentText() == "TCPIP::10.0.0.5::INSTR"
+    assert w2.data_dir_edit.text() == str(tmp_path / "elsewhere")
+    assert not w2.bluefors_check.isChecked()
+    assert w2.bluefors_edit.text() == "http://10.1.1.1:5001"
+    assert w2._bf_source[0] == "http://10.1.1.1:5001"
+    w2.shutdown()
+
+
+def test_explicit_arguments_override_saved(qtbot, tmp_path, warnings):
+    w = _open(qtbot, tmp_path)
+    w.data_dir_edit.setText(str(tmp_path / "saved"))
+    w.resource_combo.setCurrentText("SAVED::INSTR")
+    w.shutdown()
+    w2 = _open(qtbot, tmp_path, resource="CLI::INSTR", data_dir=tmp_path / "cli")
+    assert w2.resource_combo.currentText() == "CLI::INSTR"
+    assert w2.data_dir_edit.text() == str(tmp_path / "cli")
+    w2.shutdown()
+
+
+def test_bad_saved_values_fall_back_to_defaults(qtbot, tmp_path, warnings):
+    ini = _ini(tmp_path)
+    ini.setValue("sweep/points", "not a number")
+    ini.setValue("sweep/start_mhz", "58")
+    ini.setValue("instrument/completion", "bogus")
+    ini.sync()
+    w = _open(qtbot, tmp_path)
+    assert w.points_box.value() == config.DEFAULT_POINTS
+    assert w.start_box.value() == 58
+    assert w.completion_combo.currentIndex() == 0
+    w.shutdown()

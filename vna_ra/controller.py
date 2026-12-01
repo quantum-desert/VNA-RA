@@ -109,6 +109,15 @@ def format_hms(seconds: float) -> str:
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
+def format_duration(seconds: float) -> str:
+    """Short human duration: ``"0.85 s"``, ``"54.3 s"``, ``"3.2 min"``."""
+    if seconds < 10:
+        return f"{seconds:.2f} s"
+    if seconds < 120:
+        return f"{seconds:.1f} s"
+    return f"{seconds / 60:.1f} min"
+
+
 # --------------------------------------------------------------------------- reporting
 @dataclass
 class RunStatus:
@@ -275,12 +284,14 @@ class SweepController:
             lines = [f"Sweep {run.sweep_index}",
                      f"Start: {start_hz / 1e6:.6f} MHz",
                      f"Stop: {stop_hz / 1e6:.6f} MHz"]
-        lines.append("Measuring: " + ", ".join(self.traces))
-        self.listener.on_message(lines)
-
         self.vna.configure_sweep(start_hz, stop_hz, max(1, round(s.points)), s.rbw_hz)
         if s.power_dbm is not None:
             self.vna.set_power(s.power_dbm)
+        sweep_s = self.vna.sweep_time_s()
+        if sweep_s is not None:
+            lines.append("Sweep time: " + format_duration(sweep_s))
+        lines.append("Measuring: " + ", ".join(self.traces))
+        self.listener.on_message(lines)
         self.vna.start_single_sweep()
         self.listener.on_sweeping(True)
         self._set_state(State.WAIT_SWEEP_DONE)

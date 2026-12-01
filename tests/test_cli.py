@@ -11,8 +11,8 @@ from vna_ra.__main__ import parse_args
 def test_defaults():
     args = parse_args([])
     assert args.simulate is False
-    assert args.resource == config.DEFAULT_RESOURCE
-    assert args.data_dir == config.DEFAULT_DATA_DIR
+    assert args.resource is None  # -> last used, else config.DEFAULT_RESOURCE
+    assert args.data_dir is None  # -> last used, else config.DEFAULT_DATA_DIR
     assert args.no_warning is False
 
 

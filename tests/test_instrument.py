@@ -49,6 +49,7 @@ def test_configure_sweep_commands_full_precision():
         "SENS2:FREQ:STOP 67000000",
         "SENS2:SWE:POIN 100000",
         "SENS2:BAND 200",
+        "SENS2:SWE:COUN 1",  # one trigger = one sweep, whatever the front panel says
     ]
 
 
