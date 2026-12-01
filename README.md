@@ -1,0 +1,135 @@
+<img src="vna_ra/gui/assets/logo.png" alt="VNA-RA logo" width="96" align="right">
+
+# VNA-RA — ZNB sweep logger
+
+This is a Python / PySide6 port of the MATLAB App Designer app `VNA_control_converted(_update).mlapp`.
+It drives a Rohde & Schwarz ZNB20 network analyzer and sweeps up to four S-parameters (any S*ij*, *i, j* = 1–4)
+over and over. Every sweep is saved to CSV together with Bluefors temperature-controller readings, and the flange
+temperatures are plotted live.
+
+## Quick start (Windows)
+
+| Command              | What it does                                                    |
+|----------------------|-----------------------------------------------------------------|
+| `vna.bat`            | Starts the GUI for the real instrument                          |
+| `vna.bat sim`        | Starts the GUI with the built-in ZNB simulator (no hardware)    |
+| `vna.bat test`       | Runs the test-suite (extra arguments go to pytest)              |
+| `run_tests.bat`      | Same as `vna.bat test`; keeps the window open if double-clicked |
+| `vna.bat setup`      | Only creates the venv and installs the dependencies             |
+
+The first run creates a virtual environment in `.venv` with Python 3.10 or newer, found through the `py` launcher or
+`python` on PATH, and installs `requirements.txt`. Running the tests also installs `requirements-dev.txt`. Each
+requirements file is installed again whenever it changes.
+
+Any other options go to the app, for example `vna.bat --resource "USB0::0x0AAD::0x01A0::102106::INSTR" --data-dir D:\VNA_data`.
+Run `vna.bat --help` to list them all.
+
+### VISA
+
+PyVISA uses the VISA library already installed on the machine (NI-VISA, R&S VISA or Keysight IO Libraries), the same
+library MATLAB's `visadev` uses. If none is found, it falls back to the pure-Python `pyvisa-py` backend. The **Scan**
+button lists the instruments it can see.
+
+## Using the app
+
+1. **Connect.** The status lamp turns green, and the instrument's `*IDN?` string and port count appear.
+2. **Pick S-parameters** in the 4×4 grid (row *i* = receive port, column *j* = drive port). You can pick up to 4.
+   Each one gets its own plot panel, in the order you clicked them: 1 panel, 2 side by side, or a 2×2 grid. The
+   panels zoom and pan together along the frequency axis. Parameters that need more ports than the analyzer has are
+   disabled.
+
+   Channel 2 traces that already measure a chosen parameter (such as the default `Trc1` = S21) are reused. For the
+   others the app creates traces named `VNARA_Ch2_<Sij>` with `CALC2:PAR:SDEF`. Those traces aren't added to a
+   diagram on the instrument's screen.
+3. Set the sweep: start/stop (MHz), RBW (Hz), number of points, and either:
+   * **Timed mode:** the full span is swept over and over until *Runtime (hr)* has passed.
+   * **Split sweep:** the span is cut into *Window (MHz)* pieces. Each piece is swept once, and the runtime is
+     ignored.
+4. **Start.** Each sweep is saved as one file,
+   `ZNB_trace_<yyyymmdd_HHMMSS_FFF>_sweep<NNNN>_<start>Hz_to_<stop>Hz.csv`, in the data folder. The file holds all
+   the selected S-parameters. By default the folder is `..\VNA_data` next to this repo, as before, and it is
+   created automatically.
+5. **Stop** ends the run after the current step finishes.
+
+Double-click a file under *Collected files* to plot it again; its own S-parameters get the panels. *Messages* shows
+the current sweep and an activity log.
+
+### Flange temperatures
+
+The *Flange temperatures* plot shows the 50K flange, 4K flange, Still and MXC (Bluefors channels 1, 2, 5 and 6)
+against wall-clock time, all on one plot:
+
+* Tick or untick a channel to show or hide it. Each checkbox also shows that channel's latest reading.
+* **Log scale** switches the Y axis between logarithmic and linear.
+* **Y from / to** sets the range anywhere between 1 mK and 310 K. **Auto range** fits the range to the data instead.
+* **Live, every N s** polls the Bluefors source in the background (10 s by default), whether or not a run is
+  going. **Clear** empties the plot.
+
+The channel names live in `FLANGE_LABELS` in `vna_ra/config.py`. In simulator mode the temperatures are simulated
+too.
+
+## CSV format
+
+One file per sweep. Every selected S-parameter gets four columns:
+
+```
+Measurement Timestamp: 01-Dec-2026 10:43:12
+Sweep Index: 1
+Sweep Start Hz: 60000000
+Sweep Stop Hz: 67000000
+Split Sweep: false
+S-Parameters: S21,S11
+
+Bluefors Channel Data:
+
+C1 Temperature_K: 0.0123
+C1 Resistance_Ohm: 1523.4
+C1 Reactance_Ohm: -2.1
+...
+Frequency_Hz,S21_Real,S21_Imag,S21_Magnitude_dB,S21_Phase_deg,S11_Real,S11_Imag,S11_Magnitude_dB,S11_Phase_deg
+6.000000000000e+07,...
+```
+
+This differs from the MATLAB layout (`Frequency_Hz,Real,Imag,Magnitude_dB,Phase_deg`) even when only S21 is
+selected. Analysis scripts that look up columns by name need the `S21_` prefix. `vna_ra.data.read_trace_csv(path)`
+reads both layouts; old MATLAB files come back as S21.
+
+## Project layout
+
+```
+vna_ra/
+  config.py        defaults (resource string, sweep defaults, Bluefors URL, data folder)
+  instrument.py    ZNB SCPI driver + PyVISA transport
+  simulator.py     in-process ZNB simulator (used by "vna.bat sim" and the tests)
+  bluefors.py      Bluefors web-API client (T, R, X for channels 1, 2, 5, 6)
+  data.py          ASCII parsing, S-parameter math, filename + CSV writer/reader
+  controller.py    sweep state machine (IDLE → START_SWEEP → WAIT_SWEEP_DONE → READ_SAVE → STOPPED)
+  gui/             PySide6 + pyqtgraph user interface (sweeps run on a worker QThread)
+    sparams.py     S-parameter selector grid + 1–4 plot panels
+    temperature.py flange-temperature plot + background Bluefors poller
+    assets/        logo (SVG, PNG, ICO)
+tests/             pytest suite (pytest-qt for the GUI, runs headless)
+```
+
+## Differences from the MATLAB version
+
+* **Responsive GUI.** Instrument I/O runs on a background thread, so the window no longer freezes during the
+  60-second trace transfer.
+* **Full frequency precision.** Frequencies go to the instrument with `%.12g`. MATLAB's `%g` rounded them to six
+  significant digits, so a start of 61.234567 MHz was sent as 61.2346 MHz.
+* **Sweep-completion check.** The default is `INIT;*OPC` followed by polling `*ESR?`, the non-blocking method
+  R&S recommends. The original polling of `*OPC?` with a 1-second timeout can still be selected under
+  *Sweep done check*.
+* **Bluefors readings.** A value that fails to read is saved as `NaN` on its own; before, any failure set all
+  12 values to `NaN`. If the server can't be reached, the remaining reads are skipped so the sweep isn't held up.
+  Bluefors logging can be turned off in the GUI.
+* **Bluefors source.** By default the app reads the temperature controller's own REST API
+  (`http://169.254.253.20:5001`), so the Bluefors control software doesn't need to be running. A URL containing
+  `/values` (e.g. `http://127.0.0.1:49099/values/`, the MATLAB app's source) uses the control-software API instead.
+  The MXC channel reports no temperature (NaN) while its sensor is outside its calibration range, e.g. at room
+  temperature; its resistance and reactance are still logged.
+* **Power.** The MATLAB power field was disabled (marked TODO). Here it is opt-in: tick *Power* to send
+  `SOUR2:POW`. Otherwise the instrument setting is left alone.
+* **Progress.** The bar shows 100 % only when a run finishes, not after a manual stop. In split-sweep mode,
+  progress counts completed windows.
+* **Simulator.** A simulator mode lets you try the app without the instrument.

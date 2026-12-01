@@ -1,0 +1,5 @@
+PySide6-Essentials>=6.8
+pyqtgraph>=0.13.7
+numpy>=1.26
+pyvisa>=1.14
+pyvisa-py>=0.7
