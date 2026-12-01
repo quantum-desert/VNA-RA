@@ -81,6 +81,7 @@ One file per sweep. Every selected S-parameter gets four columns:
 
 ```
 Measurement Timestamp: 01-Dec-2026 10:43:12
+Run ID: 20261201_104310_120
 Sweep Index: 1
 Sweep Start Hz: 60000000
 Sweep Stop Hz: 67000000
@@ -100,6 +101,22 @@ Frequency_Hz,S21_Real,S21_Imag,S21_Magnitude_dB,S21_Phase_deg,S11_Real,S11_Imag,
 This differs from the MATLAB layout (`Frequency_Hz,Real,Imag,Magnitude_dB,Phase_deg`) even when only S21 is
 selected. Analysis scripts that look up columns by name need the `S21_` prefix. `vna_ra.data.read_trace_csv(path)`
 reads both layouts; old MATLAB files come back as S21.
+
+## Run metadata file
+
+Each run (Start → Stop) also writes one `ZNB_run_<run id>_metadata.txt` next to its CSVs. It holds the run
+settings (span, points, RBW, power, S-parameters, runtime or infinity mode, split windows), the instrument ID,
+VISA resource and Bluefors URL; then one row per saved sweep (file name, time, elapsed seconds, flange
+temperatures); and when the run ends, the end time, duration, end reason, sweep count and total size. The file
+is only appended to, so a crash keeps everything up to the last sweep (only the summary is missing). Every sweep
+CSV carries the same `Run ID`. `vna_ra.data.read_run_log(path)` returns `(info dict, sweep rows)`.
+
+## Infinity mode
+
+Tick **∞ Infinity mode** to ignore the runtime and sweep until you press **Stop** (with split sweep, the windows
+repeat forever). Switching it on flashes a red warning for a few seconds (click to dismiss) that also shows the
+free disk space. While it runs, *Remaining* shows ∞ and the progress bar is a busy bar. Infinity mode is not
+remembered between sessions, so the app always opens in a timed mode.
 
 ## Project layout
 

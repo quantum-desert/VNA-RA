@@ -76,6 +76,8 @@ QCheckBox::indicator {{
     border: 1px solid {BORDER}; background: {SURFACE_2};
 }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; }}
+QCheckBox#infinity:checked {{ color: {RED}; font-weight: bold; }}
+QCheckBox#infinity::indicator:checked {{ background: {RED}; border: 1px solid {RED}; }}
 
 QPushButton {{
     background: {SURFACE_2};

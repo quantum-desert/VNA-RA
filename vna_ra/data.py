@@ -163,6 +163,8 @@ class SweepMetadata:
     overall_stop_hz: float = math.nan
     window_hz: float = math.nan
     readings: list[ChannelReading] = field(default_factory=list)
+    #: Identifies the run (Start -> Stop) this sweep belongs to; see :class:`RunLog`.
+    run_id: str = ""
 
 
 # --------------------------------------------------------------------------- formatting
@@ -192,10 +194,20 @@ def matlab_timestamp(ts: datetime) -> str:
     return ts.strftime("%d-%b-%Y %H:%M:%S")
 
 
+def file_stamp(ts: datetime) -> str:
+    """``yyyymmdd_HHMMSS_FFF``, used in file names and as the run ID."""
+    return ts.strftime("%Y%m%d_%H%M%S_") + f"{ts.microsecond // 1000:03d}"
+
+
 def make_filename(ts: datetime, sweep_index: int, start_hz: float, stop_hz: float) -> str:
     """``ZNB_trace_<yyyymmdd_HHMMSS_FFF>_sweep<NNNN>_<start>Hz_to_<stop>Hz.csv``."""
-    stamp = ts.strftime("%Y%m%d_%H%M%S_") + f"{ts.microsecond // 1000:03d}"
+    stamp = file_stamp(ts)
     return f"ZNB_trace_{stamp}_sweep{sweep_index:04d}_{start_hz:.0f}Hz_to_{stop_hz:.0f}Hz.csv"
+
+
+def make_run_filename(run_id: str) -> str:
+    """``ZNB_run_<run id>_metadata.txt``."""
+    return f"ZNB_run_{run_id}_metadata.txt"
 
 
 def data_columns(params: Iterable[str]) -> list[str]:
@@ -207,8 +219,10 @@ def data_columns(params: Iterable[str]) -> list[str]:
 
 # --------------------------------------------------------------------------- CSV I/O
 def header_lines(meta: SweepMetadata, params: Sequence[str]) -> list[str]:
-    lines = [
-        f"Measurement Timestamp: {matlab_timestamp(meta.timestamp)}",
+    lines = [f"Measurement Timestamp: {matlab_timestamp(meta.timestamp)}"]
+    if meta.run_id:
+        lines.append(f"Run ID: {meta.run_id}")
+    lines += [
         f"Sweep Index: {meta.sweep_index}",
         f"Sweep Start Hz: {fmt_g(meta.start_hz)}",
         f"Sweep Stop Hz: {fmt_g(meta.stop_hz)}",
@@ -314,3 +328,87 @@ def read_trace_csv(path: Path | str) -> LoadedSweep:
         params = [c[: -len("_Real")] for c in columns if c.endswith("_Real")]
         s = {p: col[f"{p}_Real"] + 1j * col[f"{p}_Imag"] for p in params}
     return LoadedSweep(header, SweepData(col["Frequency_Hz"], s))
+
+
+# --------------------------------------------------------------------------- run metadata
+class RunLog:
+    """One metadata file per run (Start -> Stop), shared by all of its sweeps.
+
+    Layout (``Key: value`` lines like the sweep CSV headers)::
+
+        VNA-RA Run Metadata
+        Run ID: 20261201_160102_517
+        ...run settings and instrument...
+
+        Sweeps:
+        Sweep_Index,Timestamp,Elapsed_s,Start_Hz,Stop_Hz,File,Size_Bytes,C1_Temperature_K,...
+        1,01-Dec-2026 16:01:58,55.912,60000000,70000000,ZNB_trace_..._sweep0001_....csv,812345,...
+
+        Run Ended: 01-Dec-2026 18:30:00
+        End Reason: Stopped by user
+        ...
+
+    The file is only ever appended to: the header when the run starts, one row
+    per saved sweep, and the summary when it ends. A crash therefore still
+    leaves everything up to the last saved sweep (just without the summary).
+    """
+
+    SWEEP_COLUMNS = ("Sweep_Index", "Timestamp", "Elapsed_s", "Start_Hz", "Stop_Hz", "File",
+                     "Size_Bytes")
+
+    def __init__(self, path: Path | str, channels: Sequence[int]):
+        self.path = Path(path)
+        self.channels = list(channels)
+
+    def _append(self, lines: Iterable[str]) -> None:
+        with self.path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write("".join(f"{line}\n" for line in lines))
+
+    def start(self, info: Sequence[tuple[str, object]]) -> None:
+        cols = [*self.SWEEP_COLUMNS, *(f"C{c}_Temperature_K" for c in self.channels)]
+        self._append(["VNA-RA Run Metadata", *(f"{k}: {_meta_value(v)}" for k, v in info),
+                      "", "Sweeps:", ",".join(cols)])
+
+    def add_sweep(self, meta: SweepMetadata, file: Path, size_bytes: int, elapsed_s: float) -> None:
+        temps = {r.channel: r.temperature_k for r in meta.readings}
+        row = [str(meta.sweep_index), matlab_timestamp(meta.timestamp), f"{elapsed_s:.3f}",
+               fmt_g(meta.start_hz), fmt_g(meta.stop_hz), Path(file).name, str(size_bytes),
+               *(fmt_g(temps.get(c, math.nan)) for c in self.channels)]
+        self._append([",".join(row)])
+
+    def finish(self, info: Sequence[tuple[str, object]]) -> None:
+        self._append(["", *(f"{k}: {_meta_value(v)}" for k, v in info)])
+
+
+def _meta_value(v: object) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return fmt_g(v)
+    if isinstance(v, datetime):
+        return matlab_timestamp(v)
+    return str(v)
+
+
+def read_run_log(path: Path | str) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """``(key/value info from header and summary, sweep rows)`` of a :class:`RunLog` file."""
+    info: dict[str, str] = {}
+    rows: list[dict[str, str]] = []
+    cols: list[str] | None = None
+    in_table = False
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line == "Sweeps:":
+            in_table = True
+            continue
+        if in_table:
+            if not line.strip():
+                in_table = False
+            elif cols is None:
+                cols = line.split(",")
+            else:
+                rows.append(dict(zip(cols, line.split(","))))
+            continue
+        if ":" in line:
+            key, _, value = line.partition(":")
+            info[key.strip()] = value.strip()
+    return info, rows

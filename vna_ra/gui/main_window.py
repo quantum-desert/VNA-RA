@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 from typing import Callable
 
@@ -23,6 +24,7 @@ from ..instrument import CompletionMode, PyVisaTransport, Transport, ZNB, list_r
 from ..simulator import SimulatedBluefors, SimulatedZNB
 from . import persist, theme
 from .accordion import Accordion
+from .alarm import AlarmOverlay
 from .sparams import SParamPanels, SParamSelector
 from .temperature import TemperaturePanel
 from .widgets import Card, Lamp, Metric, number_box
@@ -101,6 +103,7 @@ class MainWindow(QMainWindow):
         self._build_ui(simulate, resource or config.DEFAULT_RESOURCE,
                        Path(data_dir or config.DEFAULT_DATA_DIR))
         self._install_log_handler()
+        self.infinity_alarm = AlarmOverlay(self)
         if settings is not None:
             skip = {k for k, given in (("instrument/resource", resource),
                                        ("data/dir", data_dir)) if given is not None}
@@ -205,6 +208,11 @@ class MainWindow(QMainWindow):
         self.power_check.setToolTip("Send the source power to the VNA (the MATLAB app left this unset).")
         self.power_box = number_box(config.DEFAULT_POWER_DBM, -150, 30, 2, "dBm")
         self.power_check.toggled.connect(self._update_controls)
+        self.infinite_check = QCheckBox("∞  Infinity mode (sweep until Stop)",
+                                        objectName="infinity")
+        self.infinite_check.setToolTip("Ignore the runtime and keep sweeping until you press Stop.\n"
+                                       "With split sweep, the windows are repeated forever.")
+        self.infinite_check.toggled.connect(self._on_infinite_toggled)
         self.split_check = QCheckBox("Split sweep into windows")
         self.split_check.toggled.connect(self._update_controls)
         self.window_label = QLabel("Window")
@@ -216,6 +224,7 @@ class MainWindow(QMainWindow):
         form.addRow(self.power_check, self.power_box)
         form.addRow("# Points", self.points_box)
         form.addRow(self.runtime_label, self.runtime_box)
+        form.addRow(self.infinite_check)
         form.addRow(self.split_check)
         form.addRow(self.window_label, self.window_box)
         sweep.body.addLayout(form)
@@ -424,7 +433,7 @@ class MainWindow(QMainWindow):
 
         for w in (self.start_box, self.stop_box, self.rbw_box, self.points_box,
                   self.split_check, self.power_check, self.data_dir_edit, self.browse_button,
-                  self.bluefors_check):
+                  self.bluefors_check, self.infinite_check):
             w.setEnabled(idle)
         self.power_box.setEnabled(idle and self.power_check.isChecked())
         self.sparam_selector.setEnabled(idle)
@@ -432,8 +441,9 @@ class MainWindow(QMainWindow):
         self.window_label.setVisible(split)
         self.window_box.setVisible(split)
         self.window_box.setEnabled(idle)
-        self.runtime_box.setEnabled(idle and not split)
-        self.runtime_label.setEnabled(not split)
+        timed = not split and not self.infinite_check.isChecked()
+        self.runtime_box.setEnabled(idle and timed)
+        self.runtime_label.setEnabled(timed)
 
     def settings_from_ui(self) -> SweepSettings:
         rbw = self.rbw_box.value()
@@ -444,6 +454,7 @@ class MainWindow(QMainWindow):
             rbw_hz=rbw if rbw > 0 else None,
             runtime_hr=self.runtime_box.value(),
             split_sweep=self.split_check.isChecked(),
+            infinite=self.infinite_check.isChecked(),
             window_hz=self.window_box.value() * 1e6 if self.split_check.isChecked() else None,
             power_dbm=self.power_box.value() if self.power_check.isChecked() else None,
             s_params=tuple(self.sparam_selector.selected()),
@@ -456,6 +467,29 @@ class MainWindow(QMainWindow):
     def _on_sparams_changed(self, params: list[str]) -> None:
         if not self.is_running:
             self.panels.set_params(params)
+
+    def _on_infinite_toggled(self, on: bool) -> None:
+        self._update_controls()
+        if on:
+            self.infinity_alarm.trigger("INFINITY MODE ARMED", self._infinity_warning_text())
+        else:
+            self.infinity_alarm.dismiss()
+
+    def _infinity_warning_text(self) -> str:
+        lines = ["The next run will sweep FOREVER.",
+                 "It will NOT stop on its own. Only the STOP button ends it.",
+                 "Every sweep is saved, and files keep piling up until the disk is full."]
+        folder = Path(self.data_dir_edit.text().strip() or config.DEFAULT_DATA_DIR)
+        probe = next((p for p in (folder, *folder.parents) if p.exists()), None)
+        if probe is not None:
+            try:
+                free_gb = shutil.disk_usage(probe).free / 1e9
+                lines.append(f"Free space on {probe.anchor or probe}: {free_gb:,.1f} GB")
+            except OSError:
+                pass
+        lines.append("")
+        lines.append("(click to dismiss)")
+        return "\n".join(lines)
 
     def _on_bluefors_source_changed(self) -> None:
         self._bf_source = (self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL,
@@ -583,7 +617,16 @@ class MainWindow(QMainWindow):
         self.elapsed_metric.set_text(status.elapsed_text)
         self.remaining_metric.set_text(status.remaining_text)
         self.sweep_metric.set_text(str(status.sweep_index))
-        self.progress.setValue(status.percent)
+        self._set_progress_busy(status.indeterminate)
+        if not status.indeterminate:
+            self.progress.setValue(status.percent)
+
+    def _set_progress_busy(self, busy: bool) -> None:
+        """Infinity mode has no percentage: show a moving busy bar instead."""
+        if busy and self.progress.maximum() != 0:
+            self.progress.setRange(0, 0)
+        elif not busy and self.progress.maximum() == 0:
+            self.progress.setRange(0, 100)
 
     def _on_message(self, lines: list[str]) -> None:
         self.message_label.setText("\n".join(lines))
@@ -624,6 +667,7 @@ class MainWindow(QMainWindow):
         self._worker = None
         self.sweeping_lamp.set_on(False)
         self.saving_lamp.set_on(False)
+        self._set_progress_busy(False)
         self._update_controls()
 
     # ================================================================== files

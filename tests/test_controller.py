@@ -342,3 +342,101 @@ def test_front_panel_sweep_count_is_reset_to_one(sim, vna, tmp_path, clock, wall
     clock.advance(0.2)  # longer than one 0.11 s sweep, far shorter than ten
     ctrl.tick()
     assert ctrl.state is State.READ_SAVE
+
+
+# ------------------------------------------------------------------ infinity mode
+def test_infinite_validates_without_runtime():
+    SweepSettings(60e6, 67e6, 11, runtime_hr=0, infinite=True).validate()
+    assert SweepSettings(60e6, 67e6, 11, runtime_hr=0.5, infinite=True).runtime_s == math.inf
+
+
+def test_infinite_timed_run_ignores_runtime_until_stopped(vna, tmp_path, clock, wallclock):
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, runtime_hr=1 / 3600, infinite=True)
+    ctrl.start()
+    for _ in range(400):  # 100 s of fake time, far past the 1 s runtime
+        ctrl.tick()
+        clock.advance(0.25)
+    assert ctrl.is_running
+    assert len(rec.saved) > 50
+    st = ctrl.status()
+    assert st.remaining_text == "∞" and st.indeterminate and st.percent == 0
+    ctrl.stop()
+    assert not ctrl.is_running and not ctrl.completed
+    assert not ctrl.status().indeterminate
+
+
+def test_infinite_split_cycles_windows(vna, tmp_path, clock, wallclock):
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, split_sweep=True, window_hz=3.5e6,
+                     infinite=True)
+    ctrl.start()
+    for _ in range(200):
+        ctrl.tick()
+        clock.advance(0.25)
+    assert ctrl.is_running
+    windows = [(r.start_hz, r.stop_hz) for r in rec.saved]
+    assert len(windows) >= 6
+    assert windows[:4] == [(60e6, 63.5e6), (63.5e6, 67e6)] * 2
+    assert ctrl._run.passes >= 2
+
+
+# ------------------------------------------------------------------ run metadata file
+def run_logs(tmp_path):
+    return sorted((tmp_path / "data").glob("ZNB_run_*_metadata.txt"))
+
+
+def test_one_run_file_lists_every_sweep(vna, tmp_path, clock, wallclock):
+    from vna_ra.data import read_run_log
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, runtime_hr=3 / 3600, power_dbm=-20)
+    run_to_end(ctrl, clock)
+    [path] = run_logs(tmp_path)
+    info, rows = read_run_log(path)
+    assert info["Run ID"] == ctrl.run_id
+    assert info["Instrument"].startswith("Rohde-Schwarz")
+    assert info["Points"] == "11" and info["RBW Hz"] == "100"
+    assert info["Source Power dBm"] == "-20"
+    assert info["S-Parameters"] == "S21" and info["Infinity Mode"] == "false"
+    assert info["Runtime hr"] == f"{3 / 3600:.12g}"
+    assert info["Completed"] == "true" and info["End Reason"].startswith("Runtime finished")
+    assert int(info["Sweeps Saved"]) == len(rec.saved) == len(rows) > 1
+    assert [int(r["Sweep_Index"]) for r in rows] == list(range(1, len(rows) + 1))
+    assert [r["File"] for r in rows] == [s.path.name for s in rec.saved]
+    assert all(r["C1_Temperature_K"] == "0.015" for r in rows)
+    # every sweep CSV points back at its run
+    assert all(read_trace_csv(s.path).header["Run ID"] == ctrl.run_id for s in rec.saved)
+
+
+def test_each_start_gets_its_own_run_file(vna, tmp_path, clock, wallclock):
+    for _ in range(2):
+        ctrl, _rec = make(vna, tmp_path, clock, wallclock, split_sweep=True, window_hz=7e6)
+        run_to_end(ctrl, clock)
+    assert len(run_logs(tmp_path)) == 2
+
+
+def test_stopped_infinite_run_records_reason(vna, tmp_path, clock, wallclock):
+    from vna_ra.data import read_run_log
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, infinite=True)
+    ctrl.start()
+    for _ in range(20):
+        ctrl.tick()
+        clock.advance(0.25)
+    ctrl.stop()
+    info, rows = read_run_log(run_logs(tmp_path)[0])
+    assert info["Infinity Mode"] == "true" and info["Runtime hr"] == "until stopped"
+    assert info["End Reason"] == "Stopped by user" and info["Completed"] == "false"
+    assert len(rows) == len(rec.saved) > 0
+
+
+def test_run_file_survives_error(vna, sim, tmp_path, clock, wallclock):
+    from vna_ra.data import read_run_log
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, runtime_hr=1)
+    ctrl.start()
+    for _ in range(8):
+        ctrl.tick()
+        clock.advance(0.25)
+    sim.close()  # instrument vanishes mid-run
+    for _ in range(4):
+        ctrl.tick()
+        clock.advance(0.25)
+    assert not ctrl.is_running
+    info, rows = read_run_log(run_logs(tmp_path)[0])
+    assert info["End Reason"].startswith("Error") and len(rows) == len(rec.saved)

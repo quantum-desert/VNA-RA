@@ -15,6 +15,10 @@ Two run modes exist:
   runtime has elapsed.
 * **Split sweep** (``split_sweep=True``): the span is cut into windows of
   ``window_hz`` which are each swept once; the runtime is ignored.
+
+With ``infinite=True`` ("infinity mode") the run never ends on its own: the
+runtime is ignored, and in split-sweep mode the windows are cycled through
+again and again. Only :meth:`SweepController.stop` (or an error) ends it.
 """
 
 from __future__ import annotations
@@ -28,8 +32,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
-from .bluefors import BlueforsClient, nan_readings
-from .data import SweepData, SweepMetadata, make_filename, normalize_s_param, write_trace_csv
+from . import __version__
+from .bluefors import CHANNELS, BlueforsClient, nan_readings
+from .data import (RunLog, SweepData, SweepMetadata, file_stamp, make_filename,
+                   make_run_filename, normalize_s_param, write_trace_csv)
 from .instrument import ZNB
 
 log = logging.getLogger(__name__)
@@ -58,6 +64,8 @@ class SweepSettings:
     rbw_hz: float | None = None
     runtime_hr: float = 1.0
     split_sweep: bool = False
+    #: Infinity mode: sweep until stopped (runtime ignored, split windows repeat).
+    infinite: bool = False
     window_hz: float | None = None
     #: Source power. ``None`` leaves the instrument setting untouched (as the MATLAB app did).
     power_dbm: float | None = None
@@ -81,12 +89,12 @@ class SweepSettings:
         if self.split_sweep:
             if self.window_hz is None or not self.window_hz > 0:
                 raise ValueError("Window must be positive.")
-        elif not self.runtime_hr > 0:
+        elif not self.infinite and not self.runtime_hr > 0:
             raise ValueError("Runtime must be positive.")
 
     @property
     def runtime_s(self) -> float:
-        return math.inf if self.split_sweep else 3600.0 * self.runtime_hr
+        return math.inf if self.split_sweep or self.infinite else 3600.0 * self.runtime_hr
 
 
 def plan_windows(start_hz: float, stop_hz: float, window_hz: float) -> list[tuple[float, float]]:
@@ -127,6 +135,8 @@ class RunStatus:
     remaining_text: str
     percent: int
     sweep_index: int
+    #: No end in sight (infinity mode): show a busy indicator instead of a percentage.
+    indeterminate: bool = False
 
 
 @dataclass
@@ -161,6 +171,8 @@ class _Run:
     t0: float
     t_end: float | None = None
     window_idx: int = 0
+    #: Completed passes over all windows (infinity mode with split sweep).
+    passes: int = 0
     sweep_index: int = 0
     completed_sweeps: int = 0
     total_mb: float = 0.0
@@ -185,6 +197,9 @@ class SweepController:
         self.finish_reason = ""
         self.completed = False
         self._run: _Run | None = None
+        #: ID and metadata file of the current run (one file per Start -> Stop).
+        self.run_id = ""
+        self.run_log: RunLog | None = None
         #: ``{param: trace name}`` on the analyzer, set up on the first sweep.
         self.traces: dict[str, str] | None = None
 
@@ -225,11 +240,18 @@ class SweepController:
         else:
             windows = [(s.start_hz, s.stop_hz)]
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        started = self.wallclock()
+        self.run_id = file_stamp(started)
+        self.run_log = RunLog(self.data_dir / make_run_filename(self.run_id),
+                              [ch for _dev, ch in getattr(self.bluefors, "channels", CHANNELS)])
+        self.run_log.start(self._run_info(started))
         self._run = _Run(windows=windows, t0=self.clock())
+        self._run_started = started
         self.traces = None
         self.completed = False
         self.finish_reason = ""
         log.info("Run started: %s", s)
+        log.info("Run metadata: %s", self.run_log.path)
         self._set_state(State.START_SWEEP)
         self._emit_status()
 
@@ -318,14 +340,16 @@ class SweepController:
                 start_hz=start_hz, stop_hz=stop_hz, split_sweep=s.split_sweep,
                 overall_start_hz=s.start_hz, overall_stop_hz=s.stop_hz,
                 window_hz=s.window_hz if s.window_hz is not None else math.nan,
-                readings=readings,
+                readings=readings, run_id=self.run_id,
             )
             path = self.data_dir / make_filename(timestamp, run.sweep_index, start_hz, stop_hz)
             write_trace_csv(path, data, meta)
+            size = path.stat().st_size
+            self.run_log.add_sweep(meta, path, size, self.elapsed_s)
         finally:
             self.listener.on_saving(False)
 
-        file_mb = path.stat().st_size / 1e6
+        file_mb = size / 1e6
         run.total_mb += file_mb
         run.completed_sweeps += 1
         hours = self.elapsed_s / 3600.0
@@ -341,8 +365,13 @@ class SweepController:
         if s.split_sweep:
             run.window_idx += 1
             if run.window_idx >= len(run.windows):
-                self._finish(True, "Finished all sweep windows")
-                return
+                if not s.infinite:
+                    self._finish(True, "Finished all sweep windows")
+                    return
+                run.window_idx = 0
+                run.passes += 1
+                log.info("Infinity mode: pass %d over all windows done, starting again",
+                         run.passes)
         self._set_state(State.START_SWEEP)
 
     # ------------------------------------------------------------------ helpers
@@ -358,10 +387,64 @@ class SweepController:
         self.completed = completed
         self.finish_reason = reason
         log.info("Run finished: %s", reason)
+        self._write_run_summary()
         self._set_state(State.STOPPED)
         self.listener.on_sweeping(False)
         self.listener.on_saving(False)
         self.listener.on_finished(completed, reason)
+
+    def _run_info(self, started: datetime) -> list[tuple[str, object]]:
+        """Header of the run metadata file: what was measured, how and with what."""
+        s, vna = self.settings, self.vna
+        try:
+            idn = vna.identify()
+        except Exception as exc:  # metadata must never stop a run
+            idn = f"unknown ({exc})"
+        transport = getattr(vna, "transport", None)
+        mode = getattr(vna, "completion_mode", "")
+        inst = "instrument setting (not changed)"
+        return [
+            ("Run ID", self.run_id),
+            ("App Version", __version__),
+            ("Run Started", started),
+            ("Instrument", idn),
+            ("VISA Resource", getattr(transport, "resource_name", type(transport).__name__)),
+            ("VNA Channel", getattr(vna, "channel", "")),
+            ("VNA Ports", getattr(vna, "ports", None) or "unknown"),
+            ("Sweep Done Check", getattr(mode, "value", mode)),
+            ("Sweep Start Hz", float(s.start_hz)),
+            ("Sweep Stop Hz", float(s.stop_hz)),
+            ("Points", max(1, round(s.points))),
+            ("RBW Hz", float(s.rbw_hz) if s.rbw_hz else inst),
+            ("Source Power dBm", float(s.power_dbm) if s.power_dbm is not None else inst),
+            ("Sweeps Per Trigger", 1),
+            ("S-Parameters", ",".join(normalize_s_param(x) for x in s.s_params)),
+            ("Infinity Mode", s.infinite),
+            ("Runtime hr", "until stopped" if s.infinite
+             else "n/a (split sweep)" if s.split_sweep else float(s.runtime_hr)),
+            ("Split Sweep", s.split_sweep),
+            ("Window Hz", float(s.window_hz) if s.split_sweep and s.window_hz else "n/a"),
+            ("Data Folder", self.data_dir.resolve()),
+            ("Bluefors Logging", self.bluefors is not None),
+            ("Bluefors URL", getattr(self.bluefors, "base_url", "n/a")),
+        ]
+
+    def _write_run_summary(self) -> None:
+        run, run_log = self._run, getattr(self, "run_log", None)
+        if run is None or run_log is None:
+            return
+        try:
+            run_log.finish([
+                ("Run Ended", self.wallclock()),
+                ("Duration", format_hms(self.elapsed_s)),
+                ("Duration s", round(self.elapsed_s, 3)),
+                ("End Reason", self.finish_reason),
+                ("Completed", self.completed),
+                ("Sweeps Saved", run.completed_sweeps),
+                ("Total Data MB", round(run.total_mb, 6)),
+            ])
+        except Exception as exc:
+            log.error("Could not write the run summary to %s: %s", run_log.path, exc)
 
     def status(self) -> RunStatus:
         run = self._run
@@ -369,6 +452,8 @@ class SweepController:
         s = self.settings
         if run is None:
             remaining, raw = "", 0.0
+        elif s.infinite:
+            remaining, raw = "∞", 0.0
         elif s.split_sweep:
             total = len(run.windows)
             remaining = f"{max(0, total - run.completed_sweeps)} windows"
@@ -381,7 +466,8 @@ class SweepController:
         else:
             percent = int(min(99, math.floor(raw)))
         return RunStatus(state=self.state, elapsed_s=elapsed, elapsed_text=format_hms(elapsed),
-                         remaining_text=remaining, percent=percent, sweep_index=self.sweep_index)
+                         remaining_text=remaining, percent=percent, sweep_index=self.sweep_index,
+                         indeterminate=s.infinite and self.is_running)
 
     def _emit_status(self) -> None:
         self.listener.on_status(self.status())

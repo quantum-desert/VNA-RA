@@ -547,3 +547,45 @@ def test_bad_saved_values_fall_back_to_defaults(qtbot, tmp_path, warnings):
     assert w.start_box.value() == 58
     assert w.completion_combo.currentIndex() == 0
     w.shutdown()
+
+
+# ------------------------------------------------------------------ infinity mode
+def test_infinity_toggle_flashes_alarm_then_clears(qtbot, window):
+    window.infinity_alarm.duration_ms = 300
+    assert not window.infinity_alarm.active
+    window.infinite_check.setChecked(True)
+    assert window.infinity_alarm.active
+    assert window.infinity_alarm.geometry() == window.rect()
+    assert "FOREVER" in window.infinity_alarm.details
+    assert not window.runtime_box.isEnabled()
+    assert window.settings_from_ui().infinite
+    qtbot.waitUntil(lambda: not window.infinity_alarm.active, timeout=2000)
+
+
+def test_infinity_alarm_click_dismisses_and_untick_clears(qtbot, window):
+    window.infinite_check.setChecked(True)
+    qtbot.mouseClick(window.infinity_alarm, Qt.LeftButton)
+    assert not window.infinity_alarm.active
+    window.infinite_check.setChecked(False)
+    window.infinite_check.setChecked(True)
+    window.infinite_check.setChecked(False)
+    assert not window.infinity_alarm.active
+    assert window.runtime_box.isEnabled()
+
+
+def test_infinite_run_until_stop(qtbot, window):
+    connect(qtbot, window)
+    window.runtime_box.setValue(0.0001)  # would end after 0.36 s if not infinite
+    window.infinite_check.setChecked(True)
+    window.infinity_alarm.dismiss()
+    qtbot.mouseClick(window.start_button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: window.files_list.count() >= 3, timeout=15_000)
+    qtbot.wait(600)
+    assert window.is_running
+    assert window.remaining_metric.text() == "∞"
+    assert window.progress.maximum() == 0  # busy bar
+    assert not window.infinite_check.isEnabled()
+    qtbot.mouseClick(window.stop_button, Qt.LeftButton)
+    wait_until_idle(qtbot, window)
+    assert window.progress.maximum() == 100
+    assert "Stopped by user" in window.statusBar().currentMessage()
