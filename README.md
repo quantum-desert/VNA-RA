@@ -53,6 +53,15 @@ button lists the instruments it can see.
    created automatically.
 5. **Stop** ends the run after the current step finishes.
 
+Pick the **Mode** at the top of the *Sweep* card while no run is going:
+
+* **Repeat** is the normal mode described above: sweep over and over at one power.
+* **Single** takes one sweep at the *Power* setting, saves it, and stops. With split sweep it makes one pass over
+  the windows. The runtime and infinity mode are ignored.
+* **Power sweep** steps the power (below).
+
+You can stop a run, switch the mode, run again, and switch back.
+
 Double-click a file under *Collected files* to plot it again; its own S-parameters get the panels. *Messages* shows
 the current sweep and an activity log.
 
@@ -60,6 +69,23 @@ The **VNA sweep** plots and the **Flange temperatures** plot share one area, and
 header (or press **Ctrl+1** / **Ctrl+2**) to switch; clicking the open header collapses it and opens the other. A
 collapsed section keeps a one-line summary in its header (the latest sweep, or the four latest temperatures). Sweeps
 and temperature polling keep running whichever one is open.
+
+### Power sweep
+
+In **Power sweep** mode the *Power* row is replaced by *Power start*, *Power stop*, *Power step* and
+*Sweeps / level*. The run sets the source power (`SOUR2:POW`) to the start level, then sweeps and saves the
+selected S-parameters over the same span, points and RBW as normal mode. With split sweep it does every window.
+It repeats that *Sweeps / level* times, steps the power, and goes on until the last level.
+
+* The sweep goes up or down, from start towards stop, and the sign of the step doesn't matter. Stop is the last
+  level when the steps land on it; otherwise the last level is the one just short of it (−30 to 0 in steps of
+  7 gives −30, −23, −16, −9, −2). The line under the fields previews the levels and the total number of sweeps.
+* The runtime is ignored. *Remaining* counts the sweeps still to do.
+* With **∞ Infinity mode** the power sweep starts over at the start level until you press **Stop**.
+* The source power the instrument had before the run is read first. It is set back when the run ends, whether it
+  finished, was stopped, or failed, so a later fixed-power run without *Power* ticked behaves as before.
+* File names get the level appended: `..._60000000Hz_to_67000000Hz_-35dBm.csv`. Each CSV header gets
+  `Source Power dBm`, `Power Sweep: true` and `Power Step: 2 of 7`.
 
 ### Flange temperatures
 
@@ -86,6 +112,9 @@ Sweep Index: 1
 Sweep Start Hz: 60000000
 Sweep Stop Hz: 67000000
 Split Sweep: false
+Source Power dBm: -35          (only when the app set the power)
+Power Sweep: true              (power sweeps only)
+Power Step: 2 of 7             (power sweeps only)
 S-Parameters: S21,S11
 
 Bluefors Channel Data:
@@ -105,9 +134,9 @@ reads both layouts; old MATLAB files come back as S21.
 ## Run metadata file
 
 Each run (Start → Stop) also writes one `ZNB_run_<run id>_metadata.txt` next to its CSVs. It holds the run
-settings (span, points, RBW, power, S-parameters, runtime or infinity mode, split windows), the instrument ID,
-VISA resource and Bluefors URL; then one row per saved sweep (file name, time, elapsed seconds, flange
-temperatures); and when the run ends, the end time, duration, end reason, sweep count and total size. The file
+settings (span, points, RBW, power or power-sweep levels, S-parameters, runtime or infinity mode, split
+windows), the instrument ID, VISA resource and Bluefors URL; then one row per saved sweep (file name, time,
+elapsed seconds, source power, flange temperatures); and when the run ends, the end time, duration, end reason, sweep count and total size. The file
 is only appended to, so a crash keeps everything up to the last sweep (only the summary is missing). Every sweep
 CSV carries the same `Run ID`. `vna_ra.data.read_run_log(path)` returns `(info dict, sweep rows)`.
 

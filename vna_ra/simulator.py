@@ -181,6 +181,8 @@ class SimulatedZNB:
             return "'" + ",".join(f"{n},{p}" for n, p in self.traces.items()) + "'"
         if re.fullmatch(r"SENS\d*:SWE:TIME\?", u):
             return f"{self.sweep_time_s:.6g}"
+        if re.fullmatch(r"SOUR\d*:POW(?:ER)?\?", u):
+            return f"{self.power_dbm:.6g}"
         if u == "*OPC?":
             if not self.sweep_done:
                 raise TransportTimeout("Simulated *OPC? timeout (sweep still running)")

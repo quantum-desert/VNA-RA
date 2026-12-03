@@ -589,3 +589,139 @@ def test_infinite_run_until_stop(qtbot, window):
     wait_until_idle(qtbot, window)
     assert window.progress.maximum() == 100
     assert "Stopped by user" in window.statusBar().currentMessage()
+
+
+# ------------------------------------------------------------------ power sweep mode
+def test_mode_switch_shows_power_sweep_fields(window):
+    form = window._sweep_form
+    assert window.fixed_mode_button.isChecked() and not window.is_power_sweep()
+    assert form.isRowVisible(window.power_box)
+    assert not form.isRowVisible(window.power_start_box)
+
+    window.power_mode_button.click()
+    assert window.is_power_sweep() and not window.fixed_mode_button.isChecked()
+    assert not form.isRowVisible(window.power_box)
+    for w in (window.power_start_box, window.power_stop_box, window.power_step_box,
+              window.sweeps_per_power_box, window.power_plan_label):
+        assert form.isRowVisible(w)
+    assert not window.runtime_box.isEnabled()  # a power sweep has no runtime
+    assert "repeat power sweep" in window.infinite_check.text()
+
+    window.fixed_mode_button.click()
+    assert not window.is_power_sweep()
+    assert form.isRowVisible(window.power_box) and window.runtime_box.isEnabled()
+
+
+def test_power_plan_preview(window):
+    window.set_power_sweep(True)
+    window.power_start_box.setValue(-30)
+    window.power_stop_box.setValue(0)
+    window.power_step_box.setValue(7)
+    text = window.power_plan_label.text()
+    assert text.startswith("5 levels: -30, -23, -16, -9, -2 dBm")
+    assert "5 sweeps in total" in text and "stops at -2 dBm" in text
+    window.split_check.setChecked(True)
+    window.window_box.setValue(3.0)  # 3 windows over 60-67 MHz
+    window.sweeps_per_power_box.setValue(2)
+    assert "30 sweeps in total" in window.power_plan_label.text()
+
+
+def test_settings_from_ui_power_sweep(window):
+    window.set_power_sweep(True)
+    window.power_start_box.setValue(-50)
+    window.power_stop_box.setValue(-20)
+    window.power_step_box.setValue(10)
+    window.sweeps_per_power_box.setValue(3)
+    s = window.settings_from_ui()
+    assert s.power_sweep and s.power_levels == [-50, -40, -30, -20]
+    assert s.sweeps_per_power == 3
+    window.set_power_sweep(False)
+    assert not window.settings_from_ui().power_sweep
+
+
+def test_gui_power_sweep_then_back_to_fixed(qtbot, window, tmp_path, factory):
+    connect(qtbot, window)
+    sim = factory.created[-1]
+    sim.power_dbm = -12.0
+    window.set_power_sweep(True)
+    window.power_start_box.setValue(-40)
+    window.power_stop_box.setValue(-30)
+    window.power_step_box.setValue(5)
+    qtbot.mouseClick(window.start_button, Qt.LeftButton)
+    assert window.is_running
+    assert not window.power_mode_button.isEnabled() and not window.fixed_mode_button.isEnabled()
+    window.set_power_sweep(False)  # ignored while running
+    assert window.is_power_sweep()
+    wait_until_idle(qtbot, window)
+
+    files = sorted((tmp_path / "VNA_data").glob("*.csv"))
+    assert [f.name.rsplit("_", 1)[1] for f in files] == ["-40dBm.csv", "-35dBm.csv",
+                                                         "-30dBm.csv"]
+    assert window.remaining_metric.text() == "0 sweeps"
+    assert window.progress.value() == 100
+    assert "Finished all power levels" in window.statusBar().currentMessage()
+    assert "-30 dBm (3/3)" in window.sparam_title.text()
+    assert sim.power_dbm == -12.0  # power given back after the sweep
+    assert window.power_mode_button.isEnabled()
+
+    # back to normal mode: fixed-power timed run, stopped by hand
+    window.set_power_sweep(False)
+    window.runtime_box.setValue(1.0)
+    qtbot.mouseClick(window.start_button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: window.files_list.count() >= 4, timeout=15_000)
+    qtbot.mouseClick(window.stop_button, Qt.LeftButton)
+    wait_until_idle(qtbot, window)
+    newest = sorted((tmp_path / "VNA_data").glob("*.csv"))[-1]
+    assert newest.name.endswith("Hz.csv")
+    assert "Stopped by user" in window.statusBar().currentMessage()
+
+
+def test_power_sweep_settings_survive_restart(qtbot, tmp_path, warnings):
+    w = _open(qtbot, tmp_path)
+    w.set_power_sweep(True)
+    w.power_start_box.setValue(-60)
+    w.power_stop_box.setValue(-45)
+    w.power_step_box.setValue(2.5)
+    w.sweeps_per_power_box.setValue(4)
+    w.close()
+
+    w2 = _open(qtbot, tmp_path)
+    s = w2.settings_from_ui()
+    assert s.power_sweep
+    assert (s.power_start_dbm, s.power_stop_dbm, s.power_step_dbm, s.sweeps_per_power) == \
+        (-60, -45, 2.5, 4)
+    w2.set_power_sweep(False)
+    w2.close()
+    w3 = _open(qtbot, tmp_path)
+    assert not w3.is_power_sweep()
+    w3.shutdown()
+
+
+def test_single_sweep_mode(qtbot, window, tmp_path):
+    connect(qtbot, window)
+    window.infinite_check.setChecked(True)
+    window.set_sweep_mode("single")
+    assert window.sweep_mode() == "single"
+    assert not window.infinite_check.isEnabled() and not window.runtime_box.isEnabled()
+    assert window._sweep_form.isRowVisible(window.power_box)
+    s = window.settings_from_ui()
+    assert s.single and not s.infinite
+    qtbot.mouseClick(window.start_button, Qt.LeftButton)
+    wait_until_idle(qtbot, window)
+    assert len(list((tmp_path / "VNA_data").glob("*.csv"))) == 1
+    assert "Single sweep finished" in window.statusBar().currentMessage()
+    assert window.progress.value() == 100
+    window.set_sweep_mode("fixed")
+    assert window.infinite_check.isEnabled()
+    window.infinite_check.setChecked(False)
+    with pytest.raises(ValueError):
+        window.set_sweep_mode("bogus")
+
+
+def test_single_mode_survives_restart(qtbot, tmp_path, warnings):
+    w = _open(qtbot, tmp_path)
+    w.set_sweep_mode("single")
+    w.close()
+    w2 = _open(qtbot, tmp_path)
+    assert w2.sweep_mode() == "single"
+    w2.shutdown()

@@ -165,6 +165,10 @@ class SweepMetadata:
     readings: list[ChannelReading] = field(default_factory=list)
     #: Identifies the run (Start -> Stop) this sweep belongs to; see :class:`RunLog`.
     run_id: str = ""
+    #: Source power sent for this sweep; ``None`` = instrument setting left unchanged.
+    power_dbm: float | None = None
+    #: Power-sweep run: ``(level number, number of levels)``, 1-based; ``None`` otherwise.
+    power_step: tuple[int, int] | None = None
 
 
 # --------------------------------------------------------------------------- formatting
@@ -199,10 +203,21 @@ def file_stamp(ts: datetime) -> str:
     return ts.strftime("%Y%m%d_%H%M%S_") + f"{ts.microsecond // 1000:03d}"
 
 
-def make_filename(ts: datetime, sweep_index: int, start_hz: float, stop_hz: float) -> str:
-    """``ZNB_trace_<yyyymmdd_HHMMSS_FFF>_sweep<NNNN>_<start>Hz_to_<stop>Hz.csv``."""
+def format_dbm(dbm: float) -> str:
+    """Power for file names and messages: ``-30``, ``-12.5``, ``5``."""
+    return f"{round(float(dbm), 6):g}"
+
+
+def make_filename(ts: datetime, sweep_index: int, start_hz: float, stop_hz: float,
+                  power_dbm: float | None = None) -> str:
+    """``ZNB_trace_<yyyymmdd_HHMMSS_FFF>_sweep<NNNN>_<start>Hz_to_<stop>Hz[_<power>dBm].csv``.
+
+    The power suffix is only added for power sweeps; plain runs keep the MATLAB pattern.
+    """
     stamp = file_stamp(ts)
-    return f"ZNB_trace_{stamp}_sweep{sweep_index:04d}_{start_hz:.0f}Hz_to_{stop_hz:.0f}Hz.csv"
+    power = "" if power_dbm is None else f"_{format_dbm(power_dbm)}dBm"
+    return (f"ZNB_trace_{stamp}_sweep{sweep_index:04d}_{start_hz:.0f}Hz_to_{stop_hz:.0f}Hz"
+            f"{power}.csv")
 
 
 def make_run_filename(run_id: str) -> str:
@@ -236,6 +251,11 @@ def header_lines(meta: SweepMetadata, params: Sequence[str]) -> list[str]:
         ]
     else:
         lines.append("Split Sweep: false")
+    if meta.power_dbm is not None:
+        lines.append(f"Source Power dBm: {fmt_g(meta.power_dbm)}")
+    if meta.power_step is not None:
+        lines += ["Power Sweep: true",
+                  f"Power Step: {meta.power_step[0]} of {meta.power_step[1]}"]
     lines.append(f"S-Parameters: {','.join(params)}")
     lines += ["", "Bluefors Channel Data:", ""]
     for r in meta.readings:
@@ -354,7 +374,7 @@ class RunLog:
     """
 
     SWEEP_COLUMNS = ("Sweep_Index", "Timestamp", "Elapsed_s", "Start_Hz", "Stop_Hz", "File",
-                     "Size_Bytes")
+                     "Size_Bytes", "Power_dBm")
 
     def __init__(self, path: Path | str, channels: Sequence[int]):
         self.path = Path(path)
@@ -373,6 +393,7 @@ class RunLog:
         temps = {r.channel: r.temperature_k for r in meta.readings}
         row = [str(meta.sweep_index), matlab_timestamp(meta.timestamp), f"{elapsed_s:.3f}",
                fmt_g(meta.start_hz), fmt_g(meta.stop_hz), Path(file).name, str(size_bytes),
+               "" if meta.power_dbm is None else fmt_g(meta.power_dbm),
                *(fmt_g(temps.get(c, math.nan)) for c in self.channels)]
         self._append([",".join(row)])
 
