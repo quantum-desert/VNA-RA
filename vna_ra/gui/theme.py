@@ -92,6 +92,9 @@ QPushButton:disabled {{ color: #4b5263; background: #15181e; border-color: #2024
 QPushButton#sparam {{ padding: 5px 0; min-width: 44px; font-size: 9pt; }}
 QPushButton#sparam:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; color: #04101f; }}
 QPushButton#sparam:checked:disabled {{ background: #2a3f66; color: #9fb4d9; }}
+QPushButton#mode {{ padding: 5px 6px; font-size: 9pt; }}
+QPushButton#mode:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; color: #04101f; }}
+QPushButton#mode:checked:disabled {{ background: #2a3f66; color: #9fb4d9; }}
 QPushButton#primary {{ background: {GREEN}; border: none; color: #04150a; font-size: 12pt; padding: 9px; }}
 QPushButton#primary:hover {{ background: #34d671; }}
 QPushButton#danger {{ background: {RED}; border: none; color: #1d0303; font-size: 12pt; padding: 9px; }}

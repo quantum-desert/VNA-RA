@@ -10,7 +10,8 @@ from typing import Callable
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+                               QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QSplitter,
@@ -18,8 +19,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, Q
 
 from .. import __version__, config
 from ..bluefors import BlueforsClient
-from ..controller import MAX_S_PARAMS, RunStatus, SavedSweep, SweepController, SweepSettings
-from ..data import read_trace_csv
+from ..controller import (MAX_S_PARAMS, RunStatus, SavedSweep, SweepController, SweepSettings,
+                          count_power_levels, plan_power_levels, plan_windows)
+from ..data import format_dbm, read_trace_csv
 from ..instrument import CompletionMode, PyVisaTransport, Transport, ZNB, list_resources
 from ..simulator import SimulatedBluefors, SimulatedZNB
 from . import persist, theme
@@ -218,15 +220,64 @@ class MainWindow(QMainWindow):
         self.window_label = QLabel("Window")
         self.window_box = number_box(config.DEFAULT_WINDOW_MHZ, 0, 1e5, 6, "MHz")
 
+        # Mode: repeat at one power (normal), single sweep, or power sweep (step the power).
+        self.fixed_mode_button = QPushButton("Repeat", objectName="mode", checkable=True)
+        self.fixed_mode_button.setToolTip("Normal mode: sweep over and over at one source power\n"
+                                          "until the runtime is over (or Stop, in infinity mode).")
+        self.power_mode_button = QPushButton("Power sweep", objectName="mode", checkable=True)
+        self.power_mode_button.setToolTip(
+            "Step the source power from start to stop. At every level the span (or every\n"
+            "split window) is swept and saved, then the power steps on. The runtime is\n"
+            "ignored, and the instrument gets its old power back at the end.")
+        self.single_mode_button = QPushButton("Single", objectName="mode", checkable=True)
+        self.single_mode_button.setToolTip(
+            "Take one sweep (one pass over the split windows) at the power set below,\n"
+            "save it and stop. The runtime and infinity mode are ignored.")
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        for b in (self.fixed_mode_button, self.single_mode_button, self.power_mode_button):
+            self.mode_group.addButton(b)
+        self.fixed_mode_button.setChecked(True)
+        self.mode_group.buttonToggled.connect(lambda *_: self._update_controls())
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(4)
+        mode_row.addWidget(self.fixed_mode_button)
+        mode_row.addWidget(self.single_mode_button)
+        mode_row.addWidget(self.power_mode_button)
+
+        lo, hi = config.POWER_MIN_DBM, config.POWER_MAX_DBM
+        self.power_start_box = number_box(config.DEFAULT_POWER_START_DBM, lo, hi, 2, "dBm")
+        self.power_stop_box = number_box(config.DEFAULT_POWER_STOP_DBM, lo, hi, 2, "dBm")
+        self.power_step_box = number_box(config.DEFAULT_POWER_STEP_DBM, 0.01, hi - lo, 2, "dB")
+        self.power_step_box.setToolTip("Size of each power step. The sweep goes from start "
+                                       "towards stop,\nup or down; stop is included when the "
+                                       "steps land on it.")
+        self.sweeps_per_power_box = number_box(config.DEFAULT_SWEEPS_PER_POWER, 1, 10_000, 0)
+        self.sweeps_per_power_box.setToolTip("Sweeps saved at each power level before stepping on")
+        self.power_plan_label = QLabel("", objectName="metricLabel", wordWrap=True)
+        for box in (self.power_start_box, self.power_stop_box, self.power_step_box,
+                    self.sweeps_per_power_box):
+            box.valueChanged.connect(self._update_power_plan)
+        self.split_check.toggled.connect(self._update_power_plan)
+        for box in (self.start_box, self.stop_box, self.window_box):
+            box.valueChanged.connect(self._update_power_plan)
+
+        form.addRow("Mode", mode_row)
         form.addRow("Sweep start", self.start_box)
         form.addRow("Sweep stop", self.stop_box)
         form.addRow("RBW", self.rbw_box)
         form.addRow(self.power_check, self.power_box)
+        form.addRow("Power start", self.power_start_box)
+        form.addRow("Power stop", self.power_stop_box)
+        form.addRow("Power step", self.power_step_box)
+        form.addRow("Sweeps / level", self.sweeps_per_power_box)
+        form.addRow(self.power_plan_label)
         form.addRow("# Points", self.points_box)
         form.addRow(self.runtime_label, self.runtime_box)
         form.addRow(self.infinite_check)
         form.addRow(self.split_check)
         form.addRow(self.window_label, self.window_box)
+        self._sweep_form = form
         sweep.body.addLayout(form)
         lay.addWidget(sweep)
 
@@ -431,9 +482,12 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(idle and connected)
         self.stop_button.setEnabled(running)
 
+        power_sweep = self.is_power_sweep()
         for w in (self.start_box, self.stop_box, self.rbw_box, self.points_box,
                   self.split_check, self.power_check, self.data_dir_edit, self.browse_button,
-                  self.bluefors_check, self.infinite_check):
+                  self.bluefors_check, self.fixed_mode_button, self.single_mode_button,
+                  self.power_mode_button, self.power_start_box, self.power_stop_box,
+                  self.power_step_box, self.sweeps_per_power_box):
             w.setEnabled(idle)
         self.power_box.setEnabled(idle and self.power_check.isChecked())
         self.sparam_selector.setEnabled(idle)
@@ -441,9 +495,77 @@ class MainWindow(QMainWindow):
         self.window_label.setVisible(split)
         self.window_box.setVisible(split)
         self.window_box.setEnabled(idle)
-        timed = not split and not self.infinite_check.isChecked()
+        # Fixed power: one (optional) power. Power sweep: start / stop / step instead.
+        form = self._sweep_form
+        form.setRowVisible(self.power_box, not power_sweep)
+        for w in (self.power_start_box, self.power_stop_box, self.power_step_box,
+                  self.sweeps_per_power_box, self.power_plan_label):
+            form.setRowVisible(w, power_sweep)
+        single = self.is_single_sweep()
+        self.infinite_check.setEnabled(idle and not single)
+        timed = (not split and not power_sweep and not single
+                 and not self.infinite_check.isChecked())
         self.runtime_box.setEnabled(idle and timed)
         self.runtime_label.setEnabled(timed)
+        self.infinite_check.setText("∞  Infinity mode (repeat power sweep until Stop)"
+                                    if power_sweep else "∞  Infinity mode (sweep until Stop)")
+        self._update_power_plan()
+
+    # ------------------------------------------------------------------ sweep mode
+    MODES = ("fixed", "single", "power_sweep")
+
+    def is_power_sweep(self) -> bool:
+        return self.power_mode_button.isChecked()
+
+    def is_single_sweep(self) -> bool:
+        return self.single_mode_button.isChecked()
+
+    def sweep_mode(self) -> str:
+        """``"fixed"`` (repeat at one power), ``"single"`` or ``"power_sweep"``."""
+        return ("power_sweep" if self.is_power_sweep()
+                else "single" if self.is_single_sweep() else "fixed")
+
+    def set_sweep_mode(self, mode: str) -> None:
+        """Switch the sweep mode (ignored while a run is going)."""
+        if mode not in self.MODES:
+            raise ValueError(f"unknown sweep mode {mode!r}")
+        if self.is_running:
+            return
+        {"fixed": self.fixed_mode_button, "single": self.single_mode_button,
+         "power_sweep": self.power_mode_button}[mode].setChecked(True)
+
+    def set_power_sweep(self, on: bool) -> None:
+        """Switch between fixed-power and power-sweep mode (only while no run is going)."""
+        self.set_sweep_mode("power_sweep" if on else "fixed")
+
+    def _update_power_plan(self) -> None:
+        """Preview of the power sweep under its settings: levels and number of sweeps."""
+        if not self.is_power_sweep():
+            return
+        start, stop = self.power_start_box.value(), self.power_stop_box.value()
+        step = self.power_step_box.value()
+        try:
+            n = count_power_levels(start, stop, step)
+            if n > config.MAX_POWER_LEVELS:
+                raise ValueError(f"{n} levels: too many (max {config.MAX_POWER_LEVELS})")
+            levels = plan_power_levels(start, stop, step)
+        except ValueError as exc:
+            self.power_plan_label.setText(str(exc))
+            return
+        shown = [format_dbm(p) for p in levels]
+        if len(shown) > 6:
+            shown = shown[:3] + ["…"] + shown[-2:]
+        windows = 1
+        if self.split_check.isChecked() and self.window_box.value() > 0 \
+                and self.stop_box.value() > self.start_box.value():
+            windows = len(plan_windows(self.start_box.value(), self.stop_box.value(),
+                                       self.window_box.value()))
+        sweeps = n * int(self.sweeps_per_power_box.value()) * windows
+        text = (f"{n} level{'s' if n != 1 else ''}: {', '.join(shown)} dBm\n"
+                f"{sweeps} sweep{'s' if sweeps != 1 else ''} in total")
+        if levels[-1] != stop:
+            text += f" (stops at {format_dbm(levels[-1])} dBm)"
+        self.power_plan_label.setText(text)
 
     def settings_from_ui(self) -> SweepSettings:
         rbw = self.rbw_box.value()
@@ -454,10 +576,16 @@ class MainWindow(QMainWindow):
             rbw_hz=rbw if rbw > 0 else None,
             runtime_hr=self.runtime_box.value(),
             split_sweep=self.split_check.isChecked(),
-            infinite=self.infinite_check.isChecked(),
+            infinite=self.infinite_check.isChecked() and not self.is_single_sweep(),
             window_hz=self.window_box.value() * 1e6 if self.split_check.isChecked() else None,
             power_dbm=self.power_box.value() if self.power_check.isChecked() else None,
             s_params=tuple(self.sparam_selector.selected()),
+            power_sweep=self.is_power_sweep(),
+            power_start_dbm=self.power_start_box.value(),
+            power_stop_dbm=self.power_stop_box.value(),
+            power_step_dbm=self.power_step_box.value(),
+            sweeps_per_power=int(round(self.sweeps_per_power_box.value())),
+            single=self.is_single_sweep(),
         )
 
     def _set_sparam_title(self, text: str) -> None:
@@ -633,8 +761,14 @@ class MainWindow(QMainWindow):
 
     def _on_sweep_saved(self, result: SavedSweep) -> None:
         self.panels.show_sweep(result.data.freq_hz, result.data.s)
+        power = ""
+        if result.power_step is not None:
+            power = (f" · {format_dbm(result.power_dbm)} dBm "  # type: ignore[arg-type]
+                     f"({result.power_step[0]}/{result.power_step[1]})")
+        elif result.power_dbm is not None:
+            power = f" · {format_dbm(result.power_dbm)} dBm"
         self._set_sparam_title(
-            f"Live · sweep {result.sweep_index} · {', '.join(result.data.params)} · "
+            f"Live · sweep {result.sweep_index} · {', '.join(result.data.params)}{power} · "
             f"{result.start_hz / 1e6:.6f} – {result.stop_hz / 1e6:.6f} MHz")
         self._history_x.append(result.elapsed_hr)
         self._history_y.append(result.total_mb)

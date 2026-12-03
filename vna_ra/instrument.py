@@ -228,6 +228,14 @@ class ZNB:
     def set_power(self, dbm: float) -> None:
         self.write(f"SOUR{self.channel}:POW {dbm:.12g}")
 
+    def power_dbm(self) -> float | None:
+        """The channel's current source power (dBm), or ``None`` if it can't be read."""
+        try:
+            return float(self.query(f"SOUR{self.channel}:POW?"))
+        except Exception as exc:
+            log.debug("Could not read the source power: %s", exc)
+            return None
+
     def start_single_sweep(self) -> None:
         ch = self.channel
         if self.completion_mode is CompletionMode.ESR:
