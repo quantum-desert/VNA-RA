@@ -1,0 +1,3 @@
+# Optional: LabOne Python API for the "Zurich UHF" tab. Install with  vna.bat zurich-setup
+# Keep the version in step with the LabOne software on the PC (LabOne 26.01 -> 26.1.x).
+zhinst-core>=26.1,<26.2

@@ -7,6 +7,8 @@ rem    vna.bat sim           start the GUI with the built-in instrument simulato
 rem    vna.bat console       start the GUI attached to this console (shows the log live)
 rem    vna.bat test [args]   run the test-suite (extra args are passed to pytest)
 rem    vna.bat setup         only create the venv / install dependencies
+rem    vna.bat zurich-setup  also install the LabOne API (requirements-zurich.txt)
+rem                          needed only for the Zurich UHF tab on real hardware
 rem
 rem  On first use a virtual environment is created in .venv and the packages in
 rem  requirements.txt (and requirements-dev.txt for tests) are installed. They are
@@ -36,9 +38,14 @@ if /i "%~1"=="test" (
     call :ensure_requirements requirements-dev.txt
     if errorlevel 1 goto :fail
 )
+if /i "%~1"=="zurich-setup" (
+    call :ensure_requirements requirements-zurich.txt
+    if errorlevel 1 goto :fail
+)
 
 rem ---- dispatch ---------------------------------------------------------------
 if /i "%~1"=="setup" goto :do_setup
+if /i "%~1"=="zurich-setup" goto :do_setup
 if /i "%~1"=="test" goto :do_test
 if /i "%~1"=="sim" goto :do_sim
 if /i "%~1"=="console" goto :do_console

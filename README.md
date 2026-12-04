@@ -17,13 +17,18 @@ temperatures are plotted live.
 | `vna.bat test`       | Runs the test-suite (extra arguments go to pytest)              |
 | `run_tests.bat`      | Same as `vna.bat test`; keeps the window open if double-clicked |
 | `vna.bat setup`      | Only creates the venv and installs the dependencies             |
+| `vna.bat zurich-setup` | Also installs the LabOne API, for the Zurich UHF tab on hardware |
 
 The first run creates a virtual environment in `.venv` with Python 3.10 or newer, found through the `py` launcher or
 `python` on PATH, and installs `requirements.txt`. Running the tests also installs `requirements-dev.txt`. Each
 requirements file is installed again whenever it changes.
 
+The LabOne API (`zhinst-core`, in `requirements-zurich.txt`) is optional and is only installed by
+`vna.bat zurich-setup`. Its version must match the LabOne software on the PC (26.01 → `zhinst-core` 26.1.x). The
+ZNB tab, simulator mode and the tests don't need it.
+
 Any other options go to the app, for example `vna.bat --resource "USB0::0x0AAD::0x01A0::102106::INSTR" --data-dir D:\VNA_data`.
-Run `vna.bat --help` to list them all. The app logs to `logsna_ra.log` (rotated at 2 MB); look there first
+Run `vna.bat --help` to list them all. The app logs to `logs\vna_ra.log` (rotated at 2 MB); look there first
 if something goes wrong.
 
 ### VISA
@@ -43,7 +48,13 @@ button lists the instruments it can see.
    Channel 2 traces that already measure a chosen parameter (such as the default `Trc1` = S21) are reused. For the
    others the app creates traces named `VNARA_Ch2_<Sij>` with `CALC2:PAR:SDEF`. Those traces aren't added to a
    diagram on the instrument's screen.
-3. Set the sweep: start/stop (MHz), RBW (Hz), number of points, and either:
+3. Set the sweep: start/stop, RBW, number of points, and either of the modes below.
+   * The frequency fields pick their unit to fit the value. A bare number is read in the unit shown. Below 1 the
+     field switches to the next smaller unit (`0.5` in a MHz field becomes `500 kHz`); 1000 or more switches to
+     the next larger one (`1500` becomes `1.5 GHz`). You can also type the unit: `250 kHz`, `5.2M`, `2 GHz`.
+   * *Points* accepts scientific notation: `1e5` is 100000, `2.5e3` is 2500.
+
+   The modes:
    * **Timed mode:** the full span is swept over and over until *Runtime (hr)* has passed.
    * **Split sweep:** the span is cut into *Window (MHz)* pieces. Each piece is swept once, and the runtime is
      ignored.
@@ -100,6 +111,58 @@ against wall-clock time, all on one plot:
 
 The channel names live in `FLANGE_LABELS` in `vna_ra/config.py`. In simulator mode the temperatures are simulated
 too.
+
+## Zurich UHF tab
+
+The second tab, **Zurich UHF · lock-in**, runs the segmented power / kinetics sweeps of the stand-alone
+`main_zurich_uhf_power_sweep_Kinetics_segmented_v4` app with the LabOne sweeper module. It uses the same driver.
+The two tabs are independent, and a ZNB run and a UHF run can go at the same time.
+
+1. **Connect.** Set the LabOne host and port (`localhost:8004`), and pick the device or leave it on *Auto*. **Find**
+   lists the devices LabOne can see. Tick *Simulate LabOne + UHF* to try the tab without hardware; `vna.bat sim`
+   ticks it for you. Without `zhinst-core` installed, the tab says to run `vna.bat zurich-setup`.
+2. **Routes.** *Sweep 1* (default Output 1, Input 1, Demod 4, Osc 1) is always on. *Sweep 2* (Output 2, Input 2,
+   Demod 8, Osc 2) is optional and runs in parallel with Sweep 1. **Read / verify** shows what LabOne has for the
+   route: demod enabled, input, oscillator, rate, amplitude and output state. Two routes can't share an output, a
+   demodulator or an oscillator. Sharing an input only gives a warning.
+3. **Segments.** Each route has 20 rows. Tick *Use* and set *F start*, *F stop* and *Points*. Each row is swept in
+   turn with *Gap* seconds between rows. Frequencies scale their unit like the ZNB fields; a bare number is read in
+   the route's *Unit*. *P mode* = **Range** uses *P start / stop / step* (both ends included). **List** uses a
+   comma-separated *P list*. Without **Power sweep**, each row is measured once at its first power. *P unit* is
+   dBm (50 Ω), Vpk or mVpk.
+4. **Mode.**
+   * **Single** sweeps every row once and saves it.
+   * **Repeat** sweeps every row over and over until **Stop**, numbering the files `continuous_0001`, `0002`, ...
+   * **Kinetics** measures for *Dwell* seconds, then waits *Wait* seconds, and repeats that cycle. It stops after
+     *Stop after N cycles* or when you press **Stop**. A sweep still going when the dwell ends is cut short and saved
+     as `_incomplete`. *Repeat spectra* keeps taking spectra until the dwell ends, numbered `_001`, `_002`, ...
+5. **Start.** The *Status* column follows each row: Awaiting, Running, Completed, Incomplete or Stopped. The plot
+   shows amplitude and phase. With a power sweep each power gets its own colour; the forward sweep is drawn solid
+   and the backward one dashed.
+
+Files go to `<Save folder>\Sweep1_Data` (and `Sweep2_Data`). The default save folder is `UHF_data` next to the ZNB
+data folder. They are named
+`<yyyymmdd-HHMMSS>_Sweep<n>_<F|R|B>_<power>_<file text>_<single|continuous_NNNN|NNNN>.csv`. The layout is the
+stand-alone app's: a `# Metadata` block, then `Option<n>_Frequency_Hz`, `_Forward_Amplitude_R`,
+`_Forward_Phase_deg`, `_Backward_Amplitude_R` and `_Backward_Phase_deg` for each row. With **Power sweep** each row
+gets its own file in `Option01\`, `Option02\`, ..., with one column group per power
+(`Option01_P003_-20dBm_Frequency_Hz`, ...). *Log file next to each CSV* writes the run log as `<name>_log.txt`.
+
+Differences from the stand-alone app:
+
+* **Amplitude restored.** The output amplitude in use before the run is set back when the run ends, however it
+  ends. Untick *Set the amplitude back after the run* to keep the old behaviour.
+* **Output limit.** A power that works out above 1.5 Vpk is refused before anything is sent.
+* **Single scans are saved** to CSV, like every other mode.
+* **Exact power steps.** Each step is computed from its index, so `-30:0.1:-20` gives `-29.0`, not
+  `-29.000000000000004`, in names and headers.
+* **Device "Auto"** picks the first device LabOne finds; the original sent the word `Auto` as a serial.
+* **Data taken by** is a field, saved in the metadata, instead of a fixed name.
+* **Error partials.** If a route fails partway, what it measured is saved as `..._error_partial.csv` and the
+  amplitude is still restored.
+* **Settings.** The tab's settings (connection, routes, all 40 segment rows, mode and data fields) are remembered
+  in the same `VNA-RA.ini` as the ZNB tab, under `zurich/state`. Profiles, the alarm and automatic PNGs from the
+  stand-alone app aren't included. **Save PNG** saves the current plot on request.
 
 ## CSV format
 
@@ -160,7 +223,14 @@ vna_ra/
   gui/             PySide6 + pyqtgraph user interface (sweeps run on a worker QThread)
     sparams.py     S-parameter selector grid + 1–4 plot panels
     temperature.py flange-temperature plot + background Bluefors poller
+    widgets.py     auto-unit frequency fields, points field with scientific notation
+    zurich_panel.py the Zurich UHF tab (segment tables, run controls, plots)
     assets/        logo (SVG, PNG, ICO)
+  zurich/          Zurich UHF lock-in (no GUI code)
+    driver.py      LabOne driver (zhinst-core), from the stand-alone app
+    engine.py      segments, power lists, run modes, CSV writer, one thread per route
+    simulator.py   in-process LabOne + UHF stand-in (simulate mode and the tests)
+    units.py       dBm ↔ Vpk, power steps, file names
 tests/             pytest suite (pytest-qt for the GUI, runs headless)
 ```
 

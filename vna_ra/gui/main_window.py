@@ -11,6 +11,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+                               QTabWidget,
                                QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -29,7 +30,8 @@ from .accordion import Accordion
 from .alarm import AlarmOverlay
 from .sparams import SParamPanels, SParamSelector
 from .temperature import TemperaturePanel
-from .widgets import Card, Lamp, Metric, number_box
+from .widgets import Card, CountBox, FrequencyBox, Lamp, Metric, number_box
+from .zurich_panel import CoreFactory, ZurichPanel, default_core_factory
 from .worker import SweepWorker
 
 log = logging.getLogger(__name__)
@@ -62,7 +64,12 @@ class QtLogHandler(logging.Handler):
         self.emitter = _LogEmitter()
         self.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", "%H:%M:%S"))
 
+    #: Loggers whose records belong to the Zurich tab's own log, not the VNA messages.
+    EXCLUDE = ("vna_ra.zurich", "vna_ra.gui.zurich_panel")
+
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name.startswith(self.EXCLUDE):
+            return
         try:
             self.emitter.line.emit(self.format(record))
         except RuntimeError:  # emitter already deleted during shutdown
@@ -76,13 +83,16 @@ class MainWindow(QMainWindow):
                  bluefors_factory: BlueforsFactory = default_bluefors_factory,
                  monitor_temperatures: bool = True,
                  temperature_poll_s: float = config.TEMPERATURE_POLL_S,
-                 settings: QSettings | None = None):
+                 settings: QSettings | None = None,
+                 zurich_core_factory: CoreFactory = default_core_factory):
         """``resource`` / ``data_dir`` given explicitly override the saved values.
 
         ``settings``: where the sidebar settings are remembered between sessions
-        (``None`` = not remembered, e.g. in tests).
+        (``None`` = not remembered, e.g. in tests). ``zurich_core_factory`` supplies the
+        LabOne API for the Zurich UHF tab (the simulator in simulate mode).
         """
         super().__init__()
+        self.zurich_core_factory = zurich_core_factory
         self.settings = settings
         self.transport_factory = transport_factory
         self.bluefors_factory = bluefors_factory
@@ -110,6 +120,7 @@ class MainWindow(QMainWindow):
             skip = {k for k, given in (("instrument/resource", resource),
                                        ("data/dir", data_dir)) if given is not None}
             persist.restore(self, settings, skip)
+            self.zurich_panel.restore_state(settings)
             self.panels.set_params(self.sparam_selector.selected())
             self._bf_source = (self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL,
                                simulate)
@@ -125,7 +136,15 @@ class MainWindow(QMainWindow):
         root.setSpacing(12)
         root.addWidget(self._build_sidebar(simulate, resource, data_dir))
         root.addWidget(self._build_content(), 1)
-        self.setCentralWidget(central)
+
+        # One tab per instrument; each keeps running while the other is shown.
+        self.instrument_tabs = QTabWidget(objectName="instrumentTabs")
+        self.instrument_tabs.setDocumentMode(True)
+        self.instrument_tabs.addTab(central, "R&&S ZNB  ·  VNA")
+        self.zurich_panel = ZurichPanel(simulate=simulate, data_dir=data_dir.parent / "UHF_data",
+                                        core_factory=self.zurich_core_factory)
+        self.instrument_tabs.addTab(self.zurich_panel, "Zurich UHF  ·  lock-in")
+        self.setCentralWidget(self.instrument_tabs)
         self.simulate_check.toggled.connect(self._on_bluefors_source_changed)
         self.bluefors_edit.editingFinished.connect(self._on_bluefors_source_changed)
         self.statusBar().showMessage("Not connected")
@@ -199,11 +218,12 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignLeft)
         form.setVerticalSpacing(8)
-        self.start_box = number_box(config.DEFAULT_START_MHZ, 0, 1e5, 6, "MHz")
-        self.stop_box = number_box(config.DEFAULT_STOP_MHZ, 0, 1e5, 6, "MHz")
-        self.rbw_box = number_box(config.DEFAULT_RBW_HZ, 0, 1e7, 1, "Hz")
+        self.start_box = FrequencyBox(config.DEFAULT_START_MHZ, 0, 1e5, "MHz")
+        self.stop_box = FrequencyBox(config.DEFAULT_STOP_MHZ, 0, 1e5, "MHz")
+        self.rbw_box = FrequencyBox(config.DEFAULT_RBW_HZ, 0, 1e7, "Hz")
         self.rbw_box.setToolTip("IF / resolution bandwidth. 0 leaves the instrument setting unchanged.")
-        self.points_box = number_box(config.DEFAULT_POINTS, 1, 1_000_001, 0, step=100)
+        self.points_box = CountBox(config.DEFAULT_POINTS, 1, 1_000_001, step=100)
+        self.points_box.setToolTip("Points per sweep. Scientific notation works: 1e5, 2.5e4.")
         self.runtime_box = number_box(config.DEFAULT_RUNTIME_HR, 0, 1e4, 3, "hr")
         self.runtime_label = QLabel("Runtime")
         self.power_check = QCheckBox("Power")
@@ -218,7 +238,7 @@ class MainWindow(QMainWindow):
         self.split_check = QCheckBox("Split sweep into windows")
         self.split_check.toggled.connect(self._update_controls)
         self.window_label = QLabel("Window")
-        self.window_box = number_box(config.DEFAULT_WINDOW_MHZ, 0, 1e5, 6, "MHz")
+        self.window_box = FrequencyBox(config.DEFAULT_WINDOW_MHZ, 0, 1e5, "MHz")
 
         # Mode: repeat at one power (normal), single sweep, or power sweep (step the power).
         self.fixed_mode_button = QPushButton("Repeat", objectName="mode", checkable=True)
@@ -252,7 +272,7 @@ class MainWindow(QMainWindow):
         self.power_step_box.setToolTip("Size of each power step. The sweep goes from start "
                                        "towards stop,\nup or down; stop is included when the "
                                        "steps land on it.")
-        self.sweeps_per_power_box = number_box(config.DEFAULT_SWEEPS_PER_POWER, 1, 10_000, 0)
+        self.sweeps_per_power_box = CountBox(config.DEFAULT_SWEEPS_PER_POWER, 1, 10_000)
         self.sweeps_per_power_box.setToolTip("Sweeps saved at each power level before stepping on")
         self.power_plan_label = QLabel("", objectName="metricLabel", wordWrap=True)
         for box in (self.power_start_box, self.power_stop_box, self.power_step_box,
@@ -842,6 +862,8 @@ class MainWindow(QMainWindow):
     def save_settings(self) -> None:
         if self.settings is not None:
             persist.save(self, self.settings)
+            self.zurich_panel.save_state(self.settings)
+            self.settings.sync()
 
     def shutdown(self, timeout_ms: int = 120_000) -> None:
         """Save settings, stop any run, wait for the worker thread and release the instrument."""
@@ -852,11 +874,12 @@ class MainWindow(QMainWindow):
             self._thread.wait(timeout_ms)
             self._on_thread_finished()
         self.disconnect_instrument()
+        self.zurich_panel.shutdown()
         self.temperature_panel.shutdown()
         logging.getLogger("vna_ra").removeHandler(self._log_handler)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
-        if self.is_running:
+        if self.is_running or self.zurich_panel.is_running:
             answer = QMessageBox.question(
                 self, "Run in progress",
                 "A run is in progress. Stop it and quit?\n"

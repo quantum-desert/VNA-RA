@@ -116,6 +116,25 @@ QProgressBar {{
 QProgressBar::chunk {{ background: {GREEN}; border-radius: 5px; }}
 
 QSplitter::handle {{ background: {BG}; }}
+QTabWidget::pane {{ border: none; background: {BG}; }}
+QTabWidget#instrumentTabs > QTabBar::tab {{ font-size: 10.5pt; padding: 8px 22px; }}
+QTabBar::tab {{
+    background: {SURFACE}; color: {MUTED}; padding: 6px 16px; margin-right: 4px;
+    border: 1px solid {BORDER}; border-bottom: none;
+    border-top-left-radius: 8px; border-top-right-radius: 8px;
+}}
+QTabBar::tab:selected {{ background: {SURFACE_2}; color: {TEXT}; border-color: {ACCENT}; }}
+QTabBar::tab:hover {{ color: {TEXT}; }}
+QTableWidget {{
+    background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 6px;
+    gridline-color: {BORDER}; selection-background-color: #23395f;
+}}
+QHeaderView::section {{
+    background: {SURFACE}; color: {MUTED}; border: none; border-right: 1px solid {BORDER};
+    border-bottom: 1px solid {BORDER}; padding: 4px; font-size: 8.5pt;
+}}
+QTableCornerButton::section {{ background: {SURFACE}; border: none; }}
+QAbstractScrollArea::corner {{ background: {SURFACE}; border: none; }}
 QStatusBar {{ background: {SURFACE}; color: {MUTED}; border-top: 1px solid {BORDER}; }}
 QToolTip {{ background: {SURFACE_2}; color: {TEXT}; border: 1px solid {BORDER}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
