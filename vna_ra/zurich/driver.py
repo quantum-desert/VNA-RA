@@ -488,16 +488,20 @@ class ZurichUHF:
                     sweeper.finish()
                     raise RuntimeError(f"LabOne sweeper timed out after {timeout_s:g} s.")
                 now = time.monotonic()
-                if progress_callback and now - last_progress > 2.0:
+                if progress_callback and now - last_progress > 1.0:
                     last_progress = now
+                    text = "LabOne sweeper running"
                     remaining = self._module_get_value(sweeper, "remainingtime")
                     if remaining is not None:
                         try:
                             value = float(remaining)
                             if not math.isnan(value):
-                                progress_callback(f"LabOne sweeper remaining: {value:.1f} s")
+                                text = f"LabOne sweeper remaining: {value:.1f} s"
                         except Exception:
                             pass
+                    # VNA-RA: also pass the module's progress (0..1) so the bar moves
+                    # during a sweep, not only between sweeps.
+                    progress_callback(text, self._sweeper_fraction(sweeper))
                 if trace_callback is not None and now - last_read > live_read_interval_s:
                     last_read = now
                     latest_trace = self._read_sweeper_partial(
@@ -618,6 +622,15 @@ class ZurichUHF:
             return self._module_value(module.get(key))
         except Exception:
             return None
+
+    @classmethod
+    def _sweeper_fraction(cls, sweeper):
+        """The sweeper module's ``progress()`` as 0..1, or ``None`` if unavailable."""
+        try:
+            value = float(cls._module_value(sweeper.progress()))
+        except Exception:
+            return None
+        return min(1.0, max(0.0, value)) if math.isfinite(value) else None
 
     @classmethod
     def _module_value(cls, value):

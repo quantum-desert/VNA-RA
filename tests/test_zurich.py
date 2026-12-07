@@ -386,6 +386,238 @@ def test_runner_preflight_warns_when_output_off(sim):
     assert any("Output 1 is OFF" in line for line in runner.log_lines)
 
 
+# ------------------------------------------------------------------ Bluefors temperatures
+def bluefors_client(fail: bool = False):
+    from vna_ra.bluefors import BlueforsClient
+    from vna_ra.simulator import SimulatedBluefors
+
+    def unreachable(*_a, **_k):
+        raise OSError("connection refused")
+
+    return BlueforsClient("http://bf.test:5001",
+                          fetch_json=unreachable if fail else SimulatedBluefors(seed=0))
+
+
+def read_temperature_log(path: Path) -> list[dict[str, str]]:
+    with Path(path).open(encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def test_bluefors_values_saved_with_each_file(sim, tmp_path):
+    drivers = connect(sim)
+    made = []
+
+    def factory():
+        made.append(bluefors_client())
+        return made[-1]
+
+    rec = Recorder()
+    z = ZurichRun(drivers, [channel()], RunConfig(data_dir=tmp_path), rec,
+                  bluefors_factory=factory)
+    z.start()
+    assert rec.finished.wait(30) and rec.outcomes == {1: "complete"}
+    assert len(made) == 1
+    [path] = [p for _, p in rec.saved]
+    meta, _, _ = read_csv(path)
+    assert meta["Bluefors logging"] == "True"
+    assert meta["Bluefors URL"] == "http://bf.test:5001"
+    assert "Bluefors read at" in meta
+    assert float(meta["C6 Temperature_K"]) == pytest.approx(0.012, rel=0.2)
+    assert float(meta["C1 Temperature_K"]) == pytest.approx(45, rel=0.2)
+    for c in (1, 2, 5, 6):
+        assert f"C{c} Resistance_Ohm" in meta and f"C{c} Reactance_Ohm" in meta
+    log_path = tmp_path / f"{z.run_id}_Sweep1_temperatures.csv"
+    [row] = read_temperature_log(log_path)
+    assert row["File"] == f"Sweep1_Data/{path.name}" and row["Incomplete"] == "False"
+    assert [p.name for p in (tmp_path / "Sweep1_Data").glob("*.csv")] == [path.name]
+    assert float(row["C6_Temperature_K"]) == float(meta["C6 Temperature_K"])
+    assert list(row)[:4] == ["Measured_At", "Elapsed_s", "File", "Incomplete"]
+
+
+def test_bluefors_log_lists_every_option_file_and_cycle(sim, tmp_path):
+    drivers = connect(sim, 2)
+    ch = channel(segments=segs((5.1e6, 5.3e6, 21, -30, -20, 10), (5.0e6, 5.05e6, 21, -40)))
+    run = RunConfig(mode="kinetics", dwell_s=0.3, wait_s=0, cycle_limit=2, power_sweep=True,
+                    data_dir=tmp_path)
+    rec = Recorder()
+    z = ZurichRun(drivers, [ch, channel(2)], run, rec, bluefors_factory=bluefors_client)
+    z.start()
+    assert rec.finished.wait(30)
+    rows = read_temperature_log(tmp_path / f"{z.run_id}_Sweep1_temperatures.csv")
+    files = [r["File"] for r in rows]
+    assert len(rows) == 4  # 2 cycles x 2 option files
+    assert files[0].startswith("Sweep1_Data/Option01/")
+    assert files[1].startswith("Sweep1_Data/Option02/")
+    assert float(rows[2]["Elapsed_s"]) > float(rows[0]["Elapsed_s"])
+    # one log per route
+    assert (tmp_path / f"{z.run_id}_Sweep2_temperatures.csv").exists()
+
+
+def test_bluefors_off_writes_nan_and_no_log(sim, tmp_path):
+    drivers = connect(sim)
+    z, rec = run_engine(drivers, [channel()], RunConfig(data_dir=tmp_path))
+    meta, _, _ = read_csv(rec.saved[0][1])
+    assert meta["Bluefors logging"] == "False" and meta["Bluefors URL"] == "n/a"
+    assert meta["C1 Temperature_K"] == "NaN" and meta["C6 Reactance_Ohm"] == "NaN"
+    assert not list(tmp_path.rglob("*_temperatures.csv"))
+
+
+def test_bluefors_unreachable_does_not_stop_the_run(sim, tmp_path):
+    drivers = connect(sim)
+    rec = Recorder()
+    z = ZurichRun(drivers, [channel()], RunConfig(data_dir=tmp_path), rec,
+                  bluefors_factory=lambda: bluefors_client(fail=True))
+    z.start()
+    assert rec.finished.wait(30) and rec.outcomes == {1: "complete"}
+    meta, _, _ = read_csv(rec.saved[0][1])
+    assert meta["Bluefors logging"] == "True" and meta["C6 Temperature_K"] == "NaN"
+    [row] = read_temperature_log(next(tmp_path.rglob("*_temperatures.csv")))
+    assert row["C1_Temperature_K"] == "NaN"
+
+
+def test_bluefors_read_once_per_pass(sim, tmp_path):
+    """Saving again from the GUI keeps the values read when the pass ended."""
+    drivers = connect(sim)
+    client = bluefors_client()
+    calls = []
+    original = client.read_all
+    client.read_all = lambda: calls.append(1) or original()
+    rec = Recorder()
+    z = ZurichRun(drivers, [channel()], RunConfig(data_dir=tmp_path), rec,
+                  bluefors_factory=lambda: client)
+    z.start()
+    assert rec.finished.wait(30)
+    runner = z.runners[1]
+    [again] = runner.save_result(runner.last_result, ["again"])
+    assert len(calls) == 1
+    assert read_csv(again)[0]["C6 Temperature_K"] == read_csv(rec.saved[0][1])[0]["C6 Temperature_K"]
+    assert len(read_temperature_log(runner.temperature_log_path)) == 1
+
+
+# ------------------------------------------------------------------ features of the original
+class PlotRecorder(Recorder):
+    def __init__(self):
+        super().__init__()
+        self.plots = []
+
+    def on_segment_plot(self, channel, path, plot):
+        self.plots.append((channel, Path(path), plot))
+
+
+def test_segment_plots_named_like_the_original(sim, tmp_path):
+    drivers = connect(sim)
+    ch = channel(segments=segs((5.1e6, 5.3e6, 21, -30, -20, 10), (5.0e6, 5.05e6, 21, -40, -40, 1)),
+                 direction="Bidirectional")
+    rec = PlotRecorder()
+    z = ZurichRun(drivers, [ch], RunConfig(data_dir=tmp_path, power_sweep=True, save_png=True,
+                                           file_text="run7", operator="EY", amp_mode="dB"), rec)
+    z.start()
+    assert rec.finished.wait(30) and rec.outcomes == {1: "complete"}
+    names = [p.name for _, p, _ in rec.plots]
+    assert len(names) == 3  # option 1 at two powers, option 2 at one
+    stamp = names[0][:15]
+    assert names == [f"{stamp}_Sweep1_B_-30dBm_run7_single_power0001_option1.png",
+                     f"{stamp}_Sweep1_B_-20dBm_run7_single_power0002_option1.png",
+                     f"{stamp}_Sweep1_B_-40dBm_run7_single_power0001_option2.png"]
+    assert all(p.parent == tmp_path / "Sweep1_Data" for _, p, _ in rec.plots)
+    plot = rec.plots[1][2]
+    assert "Data taken by EY" in plot.title and "Sweep 1, -20dBm, Option 1" in plot.title
+    assert plot.amp_mode == "dB" and plot.freq_unit == "MHz"
+    assert plot.trace.fwd_amp is not None and plot.trace.bwd_amp is not None
+    meta, _, _ = read_csv(next((tmp_path / "Sweep1_Data" / "Option01").glob("*.csv")))
+    assert meta["Save plots during sweep"] == "True" and meta["Plot amplitude Y mode"] == "dB"
+
+
+def test_no_segment_plots_unless_asked(sim, tmp_path):
+    drivers = connect(sim)
+    rec = PlotRecorder()
+    z = ZurichRun(drivers, [channel()], RunConfig(data_dir=tmp_path, live_graph=True), rec)
+    z.start()
+    assert rec.finished.wait(30)
+    assert rec.plots == []
+
+
+def test_segment_plot_names_in_repeat_and_kinetics(sim, tmp_path):
+    drivers = connect(sim)
+    rec = PlotRecorder()
+    run = RunConfig(mode="kinetics", dwell_s=0.3, wait_s=0, cycle_limit=2, save_png=True,
+                    data_dir=tmp_path)
+    z = ZurichRun(drivers, [channel()], run, rec)
+    z.start()
+    assert rec.finished.wait(30)
+    names = [p.name for _, p, _ in rec.plots]
+    assert names[0].endswith("_0001_power0001_option1.png")
+    assert names[1].endswith("_0002_power0001_option1.png")
+
+
+def test_cut_short_segment_plot_is_marked_incomplete(sim, tmp_path):
+    sim.sweep_duration_s = 5.0
+    drivers = connect(sim)
+    rec = PlotRecorder()
+    run = RunConfig(mode="kinetics", dwell_s=0.4, wait_s=0, cycle_limit=1, save_png=True,
+                    data_dir=tmp_path)
+    z = ZurichRun(drivers, [channel()], run, rec)
+    z.start()
+    assert rec.finished.wait(30)
+    [(_, path, plot)] = rec.plots
+    assert path.name.endswith("_0001_power0001_option1_incomplete.png")
+    assert "(incomplete)" in plot.title
+
+
+def test_route_folder_and_file_text(sim, tmp_path):
+    drivers = connect(sim, 2)
+    a = channel(1)
+    a.folder, a.file_text = str(tmp_path / "resonatorA"), "resA"
+    b = channel(2)
+    z, rec = run_engine(drivers, [a, b], RunConfig(data_dir=tmp_path / "save", file_text="cd3"))
+    by_route = {idx: p for idx, p in rec.saved}
+    assert by_route[1].parent == tmp_path / "resonatorA"
+    assert "_cd3_resA_single" in by_route[1].name
+    assert by_route[2].parent == tmp_path / "save" / "Sweep2_Data"
+    assert "_cd3_single" in by_route[2].name
+    assert read_csv(by_route[1])[0]["Route file text"] == "resA"
+
+
+def test_same_data_folder_is_a_warning(tmp_path):
+    a, b = channel(1), channel(2)
+    a.folder = b.folder = str(tmp_path / "shared")
+    errors, warns = route_collisions([a, b], tmp_path)
+    assert errors == [] and any("same data folder" in w for w in warns)
+    assert route_collisions([channel(1), channel(2)], tmp_path) == ([], [])
+
+
+def test_metadata_has_every_segment_row_like_the_original(sim, tmp_path):
+    drivers = connect(sim)
+    ch = channel(segments=[Segment(1, True, 5.1e6, 5.3e6, 21, -30, -10, 5, "-30, -20"),
+                           Segment(2, False, 250e3, 300e3, 11)])
+    _, rec = run_engine(drivers, [ch], RunConfig(data_dir=tmp_path))
+    meta, _, _ = read_csv(rec.saved[0][1])
+    assert meta["Option 1 enabled"] == "True" and meta["Option 2 enabled"] == "False"
+    assert meta["Option 1 start MHz"] == "5.1" and meta["Option 2 stop MHz"] == "0.3"
+    assert meta["Option 2 points"] == "11" and meta["Option 1 points"] == "21"
+    assert meta["Option 1 P Start dBm"] == "-30" and meta["Option 1 P Step dBm"] == "5"
+    assert meta["Option 1 P List dBm"] == "-30, -20"
+    assert meta["Output state note"].startswith("Output ON/OFF")
+    assert meta["Live graph during sweep"] == "False"
+
+
+def test_read_trace_result_from_the_driver(sim, tmp_path):
+    from vna_ra.zurich.engine import result_from_sweeper_trace
+    drivers = connect(sim)
+    run_engine(drivers, [channel()], RunConfig(data_dir=tmp_path))
+    trace = drivers[1].last_sweeper_trace
+    result = result_from_sweeper_trace(channel(), trace, "20261207-120000")
+    [t] = result.traces[1]
+    assert result.label == "Read Trace" and t.freq_hz.size == 51
+    assert t.fwd_amp is not None and t.bwd_amp is None
+    assert t.power_unit == "Vpk" and t.power_value == pytest.approx(dbm_to_vpk(-30))
+    runner = ChannelRunner(drivers[1], channel(), RunConfig(data_dir=tmp_path), threading.Event(),
+                           Recorder())
+    [path] = runner.save_result(result, ["read"])
+    meta, header, data = read_csv(path)
+    assert meta["Module"] == "Read Trace" and data.shape[0] == 51
+
+
 # ------------------------------------------------------------------ GUI tab
 pytest.importorskip("pytestqt")
 from PySide6.QtCore import QSettings, Qt  # noqa: E402
@@ -569,3 +801,264 @@ def test_missing_zhinst_explains_install(qtbot, window):
     qtbot.mouseClick(z.connect_button, Qt.LeftButton)
     assert not z.is_connected
     assert "vna.bat zurich-setup" in z.log_view.toPlainText()
+
+
+# ------------------------------------------------------------------ GUI: temperatures
+@pytest.mark.gui
+def test_uhf_temperature_plot_follows_the_znb_poller(window):
+    znb, uhf = window.temperature_panel, window.zurich_panel.temperature_panel
+    assert uhf.source is znb and uhf.monitor is None
+    znb.add_reading(1_800_000_000.0, {1: 44.0, 2: 3.1, 5: 0.8, 6: 0.0118})
+    assert uhf.latest[6] == pytest.approx(0.0118) and len(uhf.times) == 1
+    assert "11.80 mK" in window.zurich_panel.temperature_section.header.summary.text()
+    # Live and interval are one poller: changing them on either tab changes both
+    uhf.live_check.setChecked(False)
+    assert not znb.live_check.isChecked()
+    znb.live_check.setChecked(True)
+    assert uhf.live_check.isChecked()
+    uhf.interval_box.setValue(30)
+    assert znb.interval_box.value() == 30
+    # Clear empties both; axis settings stay per tab
+    uhf.log_check.setChecked(False)
+    assert znb.log_check.isChecked()
+    uhf.clear_button.click()
+    assert znb.times == [] and uhf.times == []
+
+
+@pytest.mark.gui
+def test_bluefors_url_is_shared_between_tabs(window):
+    z = window.zurich_panel
+    assert z.bluefors_edit.text() == window.bluefors_edit.text()
+    z.bluefors_edit.setText("http://127.0.0.1:49099/values/")
+    z.bluefors_edit.editingFinished.emit()
+    assert window.bluefors_edit.text() == "http://127.0.0.1:49099/values/"
+    assert window._bf_source[0] == "http://127.0.0.1:49099/values/"
+    window.bluefors_edit.setText("http://10.0.0.5:5001")
+    window.bluefors_edit.editingFinished.emit()
+    assert z.bluefors_edit.text() == "http://10.0.0.5:5001"
+    z.bluefors_check.setChecked(False)
+    assert not z.bluefors_edit.isEnabled() and window.bluefors_check.isChecked()
+
+
+@pytest.mark.gui
+def test_ctrl_keys_switch_the_view_on_the_tab_shown(qtbot, window):
+    z = window.zurich_panel
+    window.instrument_tabs.setCurrentIndex(1)
+    window._show_view(1)
+    assert z.views.current() == 1 and window.views.current() == 0
+    window.instrument_tabs.setCurrentIndex(0)
+    window._show_view(1)
+    assert window.views.current() == 1
+    window._show_view(0)
+    assert window.views.current() == 0 and z.views.current() == 1
+
+
+@pytest.mark.gui
+def test_run_from_the_tab_logs_temperatures(qtbot, window, tmp_path):
+    z = panel_ready(qtbot, window)
+    assert z.bluefors_check.isChecked()
+    qtbot.mouseClick(z.start_button, Qt.LeftButton)
+    assert not z.bluefors_check.isEnabled() and not z.bluefors_edit.isEnabled()
+    qtbot.waitUntil(lambda: not z.is_running, timeout=20_000)
+    folder = tmp_path / "UHF_data" / "Sweep1_Data"
+    [data] = folder.glob("*.csv")
+    meta, _, _ = read_csv(data)
+    assert meta["Bluefors logging"] == "True"
+    assert float(meta["C6 Temperature_K"]) > 0  # simulate mode: simulated fridge
+    [log_file] = folder.parent.glob("*_Sweep1_temperatures.csv")
+    assert read_temperature_log(log_file)[0]["File"] == f"Sweep1_Data/{data.name}"
+    assert z.bluefors_check.isEnabled()
+
+    z.bluefors_check.setChecked(False)
+    qtbot.mouseClick(z.start_button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: not z.is_running, timeout=20_000)
+    newest = max(folder.glob("*.csv"), key=lambda p: p.stat().st_mtime_ns)
+    assert read_csv(newest)[0]["C6 Temperature_K"] == "NaN"
+
+
+@pytest.mark.gui
+def test_temperature_settings_survive_restart(qtbot, tmp_path, warnings):
+    ini = tmp_path / "s.ini"
+    w = MainWindow(simulate=True, data_dir=tmp_path / "VNA_data", monitor_temperatures=False,
+                   settings=QSettings(str(ini), QSettings.IniFormat))
+    qtbot.addWidget(w)
+    w.zurich_panel.bluefors_check.setChecked(False)
+    w.zurich_panel.views.set_current(1)
+    w.zurich_panel.bluefors_edit.setText("http://10.0.0.7:5001")
+    w.zurich_panel.bluefors_edit.editingFinished.emit()
+    w.close()
+    w2 = MainWindow(simulate=True, data_dir=tmp_path / "VNA_data", monitor_temperatures=False,
+                    settings=QSettings(str(ini), QSettings.IniFormat))
+    qtbot.addWidget(w2)
+    z2 = w2.zurich_panel
+    assert not z2.bluefors_check.isChecked() and z2.views.current() == 1
+    assert z2.bluefors_edit.text() == "http://10.0.0.7:5001" == w2.bluefors_edit.text()
+    w2.shutdown()
+
+
+# ------------------------------------------------------------------ progress during a sweep
+class ProgressRecorder(Recorder):
+    def __init__(self):
+        super().__init__()
+        self.percents = []
+
+    def on_progress(self, channel, percent, text):
+        if percent is not None:
+            self.percents.append(percent)
+
+
+def test_progress_moves_during_a_single_sweep(sim, tmp_path):
+    """One segment, one power: the bar used to stay at 0 % until the sweep ended."""
+    sim.sweep_duration_s = 2.6
+    drivers = connect(sim)
+    rec = ProgressRecorder()
+    z = ZurichRun(drivers, [channel()], RunConfig(data_dir=tmp_path), rec)
+    z.start()
+    assert rec.finished.wait(30) and rec.outcomes == {1: "complete"}
+    middle = [p for p in rec.percents if 0 < p < 100]
+    assert len(middle) >= 2, rec.percents
+    assert middle == sorted(middle)
+    assert rec.percents[-1] == 100
+
+
+def test_progress_of_a_bidirectional_step_covers_both_scans(sim, tmp_path):
+    sim.sweep_duration_s = 1.6
+    drivers = connect(sim)
+    rec = ProgressRecorder()
+    ch = channel(segments=segs((5.1e6, 5.3e6, 21, -30), (5.0e6, 5.05e6, 21, -20)),
+                 direction="Bidirectional")
+    z = ZurichRun(drivers, [ch], RunConfig(data_dir=tmp_path), rec)
+    z.start()
+    assert rec.finished.wait(40)
+    # 2 options x 2 scans: the forward scan of option 1 sits in 0-25 %, the backward in 25-50 %
+    assert any(0 < p < 25 for p in rec.percents) and any(25 < p < 50 for p in rec.percents)
+    assert any(50 < p < 100 for p in rec.percents)
+    assert rec.percents == sorted(rec.percents)
+
+
+# ------------------------------------------------------------------ GUI: features of the original
+@pytest.mark.gui
+def test_plots_during_sweep_writes_png_per_segment(qtbot, window, tmp_path):
+    from PySide6.QtGui import QImage
+    z = panel_ready(qtbot, window)
+    t = z.routes[1].table
+    t.item(0, t.P_STOP).setText("-25")
+    t.item(0, t.P_STEP).setText("5")
+    z.power_sweep_check.setChecked(True)
+    z.save_png_check.setChecked(True)
+    qtbot.mouseClick(z.start_button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: not z.is_running, timeout=20_000)
+    folder = tmp_path / "UHF_data" / "Sweep1_Data"
+    pngs = sorted(folder.glob("*.png"))
+    assert [p.name[16:] for p in pngs] == ["Sweep1_F_-25dBm_single_power0002_option1.png",
+                                           "Sweep1_F_-30dBm_single_power0001_option1.png"]
+    img = QImage(str(pngs[0]))
+    assert not img.isNull() and img.width() > 500 and img.height() > 300
+    assert "Saved 2 segment plot(s) (PNG)." in z.log_view.toPlainText()
+    assert list((folder / "Option01").glob("*.csv"))  # CSV saving unchanged
+
+
+@pytest.mark.gui
+def test_read_labone_reads_every_enabled_route(qtbot, window):
+    z = panel_ready(qtbot, window)
+    z.routes[2].enable_check.setChecked(True)
+    z.log_view_clear()
+    assert z.log_view.toPlainText() == ""
+    qtbot.mouseClick(z.read_labone_button, Qt.LeftButton)
+    text = z.log_view.toPlainText()
+    assert "[Sweep1] Route verified" in text and "[Sweep2] Route verified" in text
+
+
+@pytest.mark.gui
+def test_read_trace_shows_and_saves_the_last_sweep(qtbot, window, tmp_path):
+    z = panel_ready(qtbot, window)
+    qtbot.mouseClick(z.read_trace_button, Qt.LeftButton)
+    assert "No sweeper trace in this session yet" in z.log_view.toPlainText()
+    qtbot.mouseClick(z.start_button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: not z.is_running, timeout=20_000)
+    qtbot.mouseClick(z.read_trace_button, Qt.LeftButton)
+    assert z.results[1].label == "Read Trace"
+    assert "Read trace: 51 points" in z.log_view.toPlainText()
+    assert z.plot_title.text().startswith("Read Trace")
+    before = set((tmp_path / "UHF_data" / "Sweep1_Data").glob("*.csv"))
+    qtbot.mouseClick(z.save_csv_button, Qt.LeftButton)
+    [new] = set((tmp_path / "UHF_data" / "Sweep1_Data").glob("*.csv")) - before
+    assert read_csv(new)[0]["Module"] == "Read Trace"
+
+
+@pytest.mark.gui
+def test_save_log(qtbot, window, tmp_path):
+    z = window.zurich_panel
+    z._log(1, "hello from the test")
+    path = z.save_log(tmp_path / "logs" / "uhf.txt")
+    assert "hello from the test" in path.read_text(encoding="utf-8")
+    assert "Log saved" in z.log_view.toPlainText()
+
+
+@pytest.mark.gui
+def test_route_folder_and_file_text_from_the_tab(qtbot, window, tmp_path):
+    z = panel_ready(qtbot, window)
+    z.routes[1].folder_edit.setText(str(tmp_path / "resA"))
+    z.routes[1].file_text_edit.setText("chipA")
+    qtbot.mouseClick(z.start_button, Qt.LeftButton)
+    assert not z.routes[1].folder_edit.isEnabled()
+    qtbot.waitUntil(lambda: not z.is_running, timeout=20_000)
+    [path] = (tmp_path / "resA").glob("*.csv")
+    assert "_chipA_single" in path.name
+
+
+@pytest.mark.gui
+def test_profiles_save_load_delete_and_persist(qtbot, tmp_path, warnings, monkeypatch):
+    ini = tmp_path / "s.ini"
+    w = MainWindow(simulate=True, data_dir=tmp_path / "VNA_data", monitor_temperatures=False,
+                   settings=QSettings(str(ini), QSettings.IniFormat))
+    qtbot.addWidget(w)
+    z = w.zurich_panel
+    z.set_mode("kinetics")
+    z.dwell_box.setValue(77)
+    z.routes[1].file_text_edit.setText("chipA")
+    z.profile_name_edit.setText("cooldown A")
+    qtbot.mouseClick(z.profile_save_button, Qt.LeftButton)
+    assert z.profile_combo.currentText() == "cooldown_A"
+    z.set_mode("single")
+    z.dwell_box.setValue(5)
+    z.routes[1].file_text_edit.setText("")
+    assert z.load_profile("cooldown_A")
+    assert z.mode() == "kinetics" and z.dwell_box.value() == 77
+    assert z.routes[1].file_text_edit.text() == "chipA"
+    w.close()
+
+    w2 = MainWindow(simulate=True, data_dir=tmp_path / "VNA_data", monitor_temperatures=False,
+                    settings=QSettings(str(ini), QSettings.IniFormat))
+    qtbot.addWidget(w2)
+    z2 = w2.zurich_panel
+    assert z2.profile_combo.currentText() == "cooldown_A"
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.No)
+    qtbot.mouseClick(z2.profile_delete_button, Qt.LeftButton)
+    assert "cooldown_A" in z2.profiles  # declined
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    qtbot.mouseClick(z2.profile_delete_button, Qt.LeftButton)
+    assert z2.profiles == {} and z2.profile_combo.count() == 0
+    w2.shutdown()
+
+
+@pytest.mark.gui
+def test_alarm_when_the_run_ends(qtbot, window, monkeypatch):
+    z = panel_ready(qtbot, window)
+    calls = []
+    monkeypatch.setattr(z, "play_alarm", lambda s: calls.append(s))
+    assert not z.alarm_box.isEnabled()
+    z.alarm_check.setChecked(True)
+    z.alarm_box.setValue(1.5)
+    qtbot.mouseClick(z.start_button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: not z.is_running, timeout=20_000)
+    assert calls == [1.5]
+
+
+@pytest.mark.gui
+def test_devices_are_searched_when_the_tab_first_opens(qtbot, window):
+    z = window.zurich_panel
+    assert "device(s)" not in z.log_view.toPlainText()
+    window.instrument_tabs.setCurrentIndex(1)
+    qtbot.waitUntil(lambda: "Found 1 device(s)" in z.log_view.toPlainText(), timeout=3000)
+    assert z.device_combo.findText("DEV2000 (UHFLI USB)") >= 0

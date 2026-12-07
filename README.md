@@ -120,14 +120,20 @@ The two tabs are independent, and a ZNB run and a UHF run can go at the same tim
 
 1. **Connect.** Set the LabOne host and port (`localhost:8004`), and pick the device or leave it on *Auto*. **Find**
    lists the devices LabOne can see. Tick *Simulate LabOne + UHF* to try the tab without hardware; `vna.bat sim`
-   ticks it for you. Without `zhinst-core` installed, the tab says to run `vna.bat zurich-setup`.
+   ticks it for you. Without `zhinst-core` installed, the tab says to run `vna.bat zurich-setup`. The first time
+   the tab is opened it searches for devices once, like the stand-alone app did at start.
+   * **Read LabOne** runs *Read / verify* for every route at once and logs what LabOne has set.
+   * **Read trace** fetches the last sweeper trace of this session (also what a stopped sweep leaves behind), plots
+     it, and lets **Save CSV** save it with `Module = Read Trace` in the metadata.
 2. **Routes.** *Sweep 1* (default Output 1, Input 1, Demod 4, Osc 1) is always on. *Sweep 2* (Output 2, Input 2,
    Demod 8, Osc 2) is optional and runs in parallel with Sweep 1. **Read / verify** shows what LabOne has for the
    route: demod enabled, input, oscillator, rate, amplitude and output state. Two routes can't share an output, a
-   demodulator or an oscillator. Sharing an input only gives a warning.
+   demodulator or an oscillator. Sharing an input only gives a warning. Each route has its own optional *Folder*
+   (empty = `<Save folder>\Sweep<n>_Data`) and *File text*, added to that route's file names after the tab-wide
+   *File text*. Two routes pointed at the same folder give a warning; the files still differ by `Sweep<n>`.
 3. **Segments.** Each route has 20 rows. Tick *Use* and set *F start*, *F stop* and *Points*. Each row is swept in
    turn with *Gap* seconds between rows. Frequencies scale their unit like the ZNB fields; a bare number is read in
-   the route's *Unit*. *P mode* = **Range** uses *P start / stop / step* (both ends included). **List** uses a
+   the route's *Unit*. *P mode* = **Step** uses *P start / stop / step* (both ends included). **List** uses a
    comma-separated *P list*. Without **Power sweep**, each row is measured once at its first power. *P unit* is
    dBm (50 Ω), Vpk or mVpk.
 4. **Mode.**
@@ -147,6 +153,41 @@ stand-alone app's: a `# Metadata` block, then `Option<n>_Frequency_Hz`, `_Forwar
 `_Forward_Phase_deg`, `_Backward_Amplitude_R` and `_Backward_Phase_deg` for each row. With **Power sweep** each row
 gets its own file in `Option01\`, `Option02\`, ..., with one column group per power
 (`Option01_P003_-20dBm_Frequency_Hz`, ...). *Log file next to each CSV* writes the run log as `<name>_log.txt`.
+Besides the original's rows, the metadata has every segment row as entered (`Option <n> enabled`, `start`, `stop`,
+`points`, `P Start` / `P Stop` / `P Step` / `P List`, all 20, used or not) and the plot settings.
+
+**Plots during sweep.** Tick *Save plots during sweep (PNG per segment)* (off by default) to get one PNG per
+segment and power, written in the route's data folder as each one finishes, to look at results without any
+processing. Amplitude (in the plot's *Amplitude* mode: linear, log or dB) is drawn above phase, forward solid and
+backward dashed, titled with the time, *Data taken by*, the sweep, power and option. The names follow the
+stand-alone app:
+`<yyyymmdd-HHMMSS>_Sweep<n>_<F|R|B>_<power>_<file text>_<single|continuous_NNNN|NNNN>_power<NNNN>_option<n>.png`,
+with `_incomplete` added for a sweep cut short. The log says how many were saved when the run ends.
+
+**Other controls.**
+
+* *Beep when the run ends, for N s* sounds an alarm when a run finishes, however it ends.
+* **Profiles** (below Start/Stop) save the whole tab (connection, routes, segments, mode, data fields) under a
+  name, and load or delete it later. They are kept in `VNA-RA.ini` under `zurich/profiles`.
+* **Save log** writes the log pane to a text file; **Clear** empties it.
+
+**Fridge temperatures.** As on the ZNB tab, *Log Bluefors temperatures* (on by default) reads channels 1, 2, 5
+and 6 when each pass over the segments ends:
+
+* Each CSV's metadata gets `Bluefors logging`, `Bluefors URL`, `Bluefors read at`, and `C<n> Temperature_K`,
+  `C<n> Resistance_Ohm` and `C<n> Reactance_Ohm` for each channel. A value that can't be read is `NaN`. With
+  logging off the rows are still there, all `NaN`.
+* Each run also writes `<run id>_Sweep<n>_temperatures.csv` in the save folder, next to `Sweep1_Data`: one row
+  per saved file (`Measured_At`, `Elapsed_s`, `File`, `Incomplete`, `C1_Temperature_K` ... `C6_Temperature_K`).
+  For kinetics, it gives temperature against cycle in one file. It is kept out of the `Sweep<n>_Data` folders,
+  so those hold only sweeps.
+* The Bluefors URL is shared with the ZNB tab: editing it on either tab changes both. In simulator mode
+  (`vna.bat sim`) the fridge is simulated too.
+
+The plot area has the same two sections as the ZNB tab, **Selected sweep trace** and **Flange temperatures**. Click
+a header or press **Ctrl+1** / **Ctrl+2** to switch; the keys act on the tab being shown. The temperature plot shows
+the same readings as the ZNB tab's, from one poller, so the fridge isn't polled twice. *Live*, the interval and
+*Clear* change both tabs; channel visibility, log scale and Y range are set per tab.
 
 Differences from the stand-alone app:
 
@@ -161,8 +202,10 @@ Differences from the stand-alone app:
 * **Error partials.** If a route fails partway, what it measured is saved as `..._error_partial.csv` and the
   amplitude is still restored.
 * **Settings.** The tab's settings (connection, routes, all 40 segment rows, mode and data fields) are remembered
-  in the same `VNA-RA.ini` as the ZNB tab, under `zurich/state`. Profiles, the alarm and automatic PNGs from the
-  stand-alone app aren't included. **Save PNG** saves the current plot on request.
+  in the same `VNA-RA.ini` as the ZNB tab, under `zurich/state`, as well as in the named profiles. **Save PNG**
+  saves the current plot on request; *Save plots during sweep* gives the original's automatic per-segment PNGs.
+* **PNG look.** The per-segment plots are drawn with pyqtgraph instead of matplotlib, so no extra package is
+  needed; the content and names are the original's.
 
 ## CSV format
 
@@ -253,8 +296,10 @@ tests/             pytest suite (pytest-qt for the GUI, runs headless)
   temperature; its resistance and reactance are still logged.
 * **Power.** The MATLAB power field was disabled (marked TODO). Here it is opt-in: tick *Power* to send
   `SOUR2:POW`. Otherwise the instrument setting is left alone.
-* **Progress.** The bar shows 100 % only when a run finishes, not after a manual stop. In split-sweep mode,
-  progress counts completed windows.
+* **Progress.** The bar shows 100 % only when a run finishes, not after a manual stop. In single, split-sweep
+  and power-sweep runs it counts finished sweeps and also moves during the sweep under way, from the
+  instrument's sweep time (`SWE:TIME?`), so a one-sweep run no longer sits at 0 %. On the UHF tab the bar
+  moves during each LabOne sweep too, from the sweeper module's own progress.
 * **Remembered settings.** The sidebar (instrument, sweep, S-parameters, data folder, Bluefors URL) is
   saved when you press Start or close the app, and restored next time, in
   `%APPDATA%\VNA-RA\VNA-RA.ini`. Delete that file to go back to the defaults. `--resource` and

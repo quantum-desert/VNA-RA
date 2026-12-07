@@ -9,10 +9,9 @@ from typing import Callable
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
-from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton,
-                               QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel,
+                               QPushButton, QVBoxLayout, QWidget)
 
 from .. import config
 from ..bluefors import BlueforsClient
@@ -86,6 +85,12 @@ class TemperaturePanel(QWidget):
 
     Channels can be shown/hidden, the Y axis switched between log and linear,
     and its range set anywhere from 1 mK to 310 K (or left on auto).
+
+    A panel made with ``source=<another panel>`` has no poller of its own: it shows
+    the source's readings, and its *Live*, interval and *Clear* controls act on the
+    source (so the fridge is polled once however many panels show it). Channel
+    visibility and the axis settings stay per panel.
+    ``compact`` puts the channel checkboxes in two columns, for a narrow plot area.
     """
 
     #: Emitted after new readings arrive or the history is cleared.
@@ -96,11 +101,17 @@ class TemperaturePanel(QWidget):
     _interval_changed = Signal(float)
     _client_reset = Signal()
 
-    def __init__(self, client_factory: Callable[[], BlueforsClient],
+    def __init__(self, client_factory: Callable[[], BlueforsClient] | None = None,
                  poll_s: float = config.TEMPERATURE_POLL_S,
                  labels: dict[int, str] = config.FLANGE_LABELS,
-                 parent: QWidget | None = None):
+                 parent: QWidget | None = None, *, source: "TemperaturePanel | None" = None,
+                 compact: bool = False):
         super().__init__(parent)
+        if (client_factory is None) == (source is None):
+            raise ValueError("Give either client_factory or source.")
+        self.source = source
+        if source is not None:
+            labels, poll_s = source.labels, source.interval_box.value()
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(0, 0, 0, 0)
         self.body.setSpacing(8)
@@ -112,14 +123,19 @@ class TemperaturePanel(QWidget):
         # --- controls -------------------------------------------------------
         top = QHBoxLayout()
         top.setSpacing(14)
+        checks = QGridLayout()
+        checks.setHorizontalSpacing(14)
+        checks.setVerticalSpacing(4)
+        per_row = 2 if compact else len(self.labels)
         self.channel_checks: dict[int, QCheckBox] = {}
-        for ch, label in self.labels.items():
+        for i, (ch, label) in enumerate(self.labels.items()):
             cb = QCheckBox()
             cb.setChecked(True)
             cb.setStyleSheet(f"QCheckBox {{ color: {CHANNEL_COLORS.get(ch, theme.TEXT)}; }}")
             cb.toggled.connect(lambda on, c=ch: self.curves[c].setVisible(on))
             self.channel_checks[ch] = cb
-            top.addWidget(cb)
+            checks.addWidget(cb, i // per_row, i % per_row)
+        top.addLayout(checks)
         top.addStretch(1)
         self.live_check = QCheckBox("Live, every")
         self.live_check.setChecked(True)
@@ -130,9 +146,8 @@ class TemperaturePanel(QWidget):
         self.interval_box.valueChanged.connect(self._interval_changed.emit)
         self.clear_button = QPushButton("Clear")
         self.clear_button.clicked.connect(self.clear)
-        top.addWidget(self.live_check)
-        top.addWidget(self.interval_box)
-        top.addWidget(self.clear_button)
+        for w in (self.live_check, self.interval_box, self.clear_button):
+            top.addWidget(w, 0, Qt.AlignTop)
         self.body.addLayout(top)
 
         axis_row = QHBoxLayout()
@@ -171,8 +186,12 @@ class TemperaturePanel(QWidget):
         self._update_check_labels()
         self._apply_axis()
 
+        if source is not None:
+            self._follow(source)
+            return
+
         # --- poller thread --------------------------------------------------
-        self._thread = QThread(self)
+        self._thread: QThread | None = QThread(self)
         self.monitor = TemperatureMonitor(client_factory, poll_s)
         self.monitor.moveToThread(self._thread)
         self.monitor.reading.connect(self.add_reading)
@@ -192,20 +211,50 @@ class TemperaturePanel(QWidget):
         box.setMinimumWidth(96)
         return box
 
+    def _follow(self, source: "TemperaturePanel") -> None:
+        self._thread = None
+        self.monitor = None
+        self.live_check.setChecked(source.live_check.isChecked())
+        self.live_check.toggled.disconnect(self._on_live_toggled)
+        self.live_check.toggled.connect(source.live_check.setChecked)
+        source.live_check.toggled.connect(self.live_check.setChecked)
+        self.interval_box.valueChanged.disconnect(self._interval_changed.emit)
+        self.interval_box.valueChanged.connect(source.interval_box.setValue)
+        source.interval_box.valueChanged.connect(self.interval_box.setValue)
+        self.clear_button.clicked.disconnect(self.clear)
+        self.clear_button.clicked.connect(source.clear)
+        source.updated.connect(self._sync_from_source)
+        self._sync_from_source()
+
+    def _sync_from_source(self) -> None:
+        src = self.source
+        assert src is not None
+        self.times = list(src.times)
+        self.values = {ch: list(v) for ch, v in src.values.items()}
+        self.latest = dict(src.latest)
+        self._redraw()
+        self._update_check_labels()
+        self.updated.emit()
+
     # ------------------------------------------------------------------ polling
     def start_monitoring(self) -> None:
-        if self.live_check.isChecked():
+        if self.source is not None:
+            self.source.start_monitoring()
+        elif self.live_check.isChecked():
             self._start_requested.emit()
 
     def source_changed(self) -> None:
         """The Bluefors URL or simulation setting changed: rebuild the client."""
-        self._client_reset.emit()
+        if self.source is not None:
+            self.source.source_changed()
+        else:
+            self._client_reset.emit()
 
     def _on_live_toggled(self, on: bool) -> None:
         (self._start_requested if on else self._stop_requested).emit()
 
     def shutdown(self, timeout_ms: int = 10_000) -> None:
-        if self._thread.isRunning():
+        if self._thread is not None and self._thread.isRunning():
             self._stop_requested.emit()
             self._thread.quit()
             self._thread.wait(timeout_ms)

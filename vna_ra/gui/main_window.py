@@ -121,6 +121,7 @@ class MainWindow(QMainWindow):
                                        ("data/dir", data_dir)) if given is not None}
             persist.restore(self, settings, skip)
             self.zurich_panel.restore_state(settings)
+            self.zurich_panel.bluefors_edit.setText(self.bluefors_edit.text())
             self.panels.set_params(self.sparam_selector.selected())
             self._bf_source = (self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL,
                                simulate)
@@ -141,12 +142,20 @@ class MainWindow(QMainWindow):
         self.instrument_tabs = QTabWidget(objectName="instrumentTabs")
         self.instrument_tabs.setDocumentMode(True)
         self.instrument_tabs.addTab(central, "R&&S ZNB  ·  VNA")
+        # The UHF tab logs from the same Bluefors source and its temperature plot follows
+        # this tab's poller, so the fridge is polled once.
         self.zurich_panel = ZurichPanel(simulate=simulate, data_dir=data_dir.parent / "UHF_data",
-                                        core_factory=self.zurich_core_factory)
+                                        core_factory=self.zurich_core_factory,
+                                        bluefors_factory=lambda: self.bluefors_factory(
+                                            *self._bf_source),
+                                        temperature_source=self.temperature_panel)
         self.instrument_tabs.addTab(self.zurich_panel, "Zurich UHF  ·  lock-in")
         self.setCentralWidget(self.instrument_tabs)
         self.simulate_check.toggled.connect(self._on_bluefors_source_changed)
         self.bluefors_edit.editingFinished.connect(self._on_bluefors_source_changed)
+        self.zurich_panel.bluefors_edit.editingFinished.connect(self._on_zurich_bluefors_edited)
+        for key, index in (("Ctrl+1", 0), ("Ctrl+2", 1)):
+            QShortcut(QKeySequence(key), self, activated=lambda i=index: self._show_view(i))
         self.statusBar().showMessage("Not connected")
 
     def _build_sidebar(self, simulate: bool, resource: str, data_dir: Path) -> QWidget:
@@ -409,8 +418,6 @@ class MainWindow(QMainWindow):
             lambda: self.temperature_section.set_summary(self.temperature_panel.summary()))
         self.temperature_section.set_summary(self.temperature_panel.summary())
         self._set_sparam_title("No data yet")
-        for key, index in (("Ctrl+1", 0), ("Ctrl+2", 1)):
-            QShortcut(QKeySequence(key), self, activated=lambda i=index: self.views.set_current(i))
 
         # --- bottom row: files / data collected / messages -------------------
         files_card = Card("Collected files")
@@ -642,7 +649,21 @@ class MainWindow(QMainWindow):
     def _on_bluefors_source_changed(self) -> None:
         self._bf_source = (self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL,
                            self.simulate_check.isChecked())
+        self.zurich_panel.bluefors_edit.setText(self.bluefors_edit.text())
         self.temperature_panel.source_changed()
+
+    def _on_zurich_bluefors_edited(self) -> None:
+        """The Bluefors URL was edited on the UHF tab: it is the same source for both tabs."""
+        text = self.zurich_panel.bluefors_edit.text()
+        if text != self.bluefors_edit.text():
+            self.bluefors_edit.setText(text)
+            self._on_bluefors_source_changed()
+
+    def _show_view(self, index: int) -> None:
+        """Ctrl+1 / Ctrl+2: sweep plot or temperatures, on the tab being shown."""
+        views = (self.zurich_panel.views if self.instrument_tabs.currentWidget()
+                 is self.zurich_panel else self.views)
+        views.set_current(index)
 
     # ================================================================== instrument
     def scan_resources(self) -> None:

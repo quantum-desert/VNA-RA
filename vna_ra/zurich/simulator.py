@@ -216,8 +216,10 @@ class SimulatedSweeper:
     def clear(self) -> None:
         self.subscribed.clear()
 
-    def progress(self) -> list[float]:
-        return [1.0 if self.finished() else 0.0]
+    def progress(self) -> np.ndarray:
+        if self._t_start is None or self.sim.sweep_duration_s <= 0:
+            return np.array([1.0 if self.finished() else 0.0])
+        return np.array([1.0 - self._remaining() / self.sim.sweep_duration_s])
 
     def read(self, flat: bool = False) -> dict:
         if self._result is None:

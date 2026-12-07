@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QObject, QSettings, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox,
                                QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
@@ -18,13 +21,18 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
+from .. import config
+from ..bluefors import BlueforsClient
 from ..zurich.driver import ZurichUHF
 from ..zurich.engine import (DIRECTIONS, MAX_VPK, POINT_TYPES, SEGMENT_COUNT, ChannelConfig,
                              ChannelRunner, GroupResult, RunConfig, RunEvents, Route, Segment,
-                             ZurichRun)
+                             SegmentPlot, ZurichRun, result_from_sweeper_trace)
 from ..zurich.simulator import SimulatedLabOne
 from ..zurich.units import FREQ_UNITS, POWER_UNITS, format_short
 from . import theme
+from .accordion import Accordion
+from .temperature import TemperaturePanel
+from .trace_png import TracePngRenderer
 from .widgets import Card, CountBox, Lamp, format_frequency, number_box, parse_frequency
 
 log = logging.getLogger(__name__)
@@ -319,6 +327,25 @@ class RouteTab(QWidget):
                 row, col = row + 1, 0
         lay.addLayout(top)
 
+        # Optional per-route data output, like the original's "Data Output <n>".
+        out = QHBoxLayout()
+        out.setSpacing(8)
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setPlaceholderText(f"<save folder>\\Sweep{index}_Data")
+        self.folder_edit.setToolTip("Folder for this route's files. Leave blank for "
+                                    f"Sweep{index}_Data inside the save folder.")
+        self.folder_button = QPushButton("…")
+        self.folder_button.setFixedWidth(30)
+        self.folder_button.clicked.connect(self._choose_folder)
+        self.file_text_edit = QLineEdit()
+        self.file_text_edit.setPlaceholderText("added to this route's file names")
+        out.addWidget(QLabel("Folder", objectName="metricLabel"))
+        out.addWidget(self.folder_edit, 3)
+        out.addWidget(self.folder_button)
+        out.addWidget(QLabel("File text", objectName="metricLabel"))
+        out.addWidget(self.file_text_edit, 2)
+        lay.addLayout(out)
+
         # --- segments -------------------------------------------------------
         self.table = SegmentTable()
         self.unit_combo.currentTextChanged.connect(self.table.set_default_unit)
@@ -364,12 +391,20 @@ class RouteTab(QWidget):
             freq_unit=self.unit_combo.currentText(), point_type=self.type_combo.currentText(),
             direction=self.direction_combo.currentText(), gap_s=self.gap_box.value(),
             power_unit=self.power_unit_combo.currentText(),
-            power_mode=self.power_mode_combo.currentText())
+            power_mode=self.power_mode_combo.currentText(),
+            folder=self.folder_edit.text().strip(), file_text=self.file_text_edit.text().strip())
+
+    def _choose_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, f"Folder for Sweep {self.index}",
+                                                self.folder_edit.text())
+        if path:
+            self.folder_edit.setText(path)
 
     def set_running(self, running: bool) -> None:
         for w in (self.output_combo, self.input_combo, self.demod_combo, self.osc_combo,
                   self.unit_combo, self.type_combo, self.direction_combo, self.gap_box,
-                  self.power_unit_combo, self.power_mode_combo, self.verify_button):
+                  self.power_unit_combo, self.power_mode_combo, self.verify_button,
+                  self.folder_edit, self.folder_button, self.file_text_edit):
             w.setEnabled(not running)
         self.enable_check.setEnabled(not running and self.index != 1)
         self.table.set_locked(running)
@@ -400,6 +435,8 @@ class RouteTab(QWidget):
                 "direction": self.direction_combo.currentText(), "gap_s": self.gap_box.value(),
                 "power_unit": self.power_unit_combo.currentText(),
                 "power_mode": self.power_mode_combo.currentText(),
+                "folder": self.folder_edit.text().strip(),
+                "file_text": self.file_text_edit.text(),
                 "segments": self.table.to_state()}
 
     def from_state(self, d: dict) -> None:
@@ -415,6 +452,8 @@ class RouteTab(QWidget):
                 combo.setCurrentText(str(d[key]))
         if "gap_s" in d:
             self.gap_box.setValue(float(d["gap_s"]))
+        self.folder_edit.setText(str(d.get("folder") or ""))
+        self.file_text_edit.setText(str(d.get("file_text") or ""))
         if d.get("segments"):
             self.table.from_state(d["segments"])
 
@@ -430,6 +469,7 @@ class _Bridge(QObject, RunEvents):
     saved = Signal(int, str)
     settings = Signal(int, object)
     finished = Signal(object)
+    segment_plot = Signal(int, object, object)
 
     def on_log(self, channel, message):
         self.log_line.emit(channel, message)
@@ -452,6 +492,9 @@ class _Bridge(QObject, RunEvents):
     def on_finished(self, outcomes):
         self.finished.emit(dict(outcomes))
 
+    def on_segment_plot(self, channel, path, plot):
+        self.segment_plot.emit(channel, path, plot)
+
 
 # =========================================================================== the tab
 class ZurichPanel(QWidget):
@@ -459,10 +502,18 @@ class ZurichPanel(QWidget):
 
     def __init__(self, *, simulate: bool = False, data_dir: Path | str = "UHF_data",
                  core_factory: CoreFactory = default_core_factory,
+                 bluefors_factory: Callable[[], BlueforsClient] | None = None,
+                 temperature_source: TemperaturePanel | None = None,
                  parent: QWidget | None = None):
+        """``bluefors_factory`` makes a client for the Bluefors URL in use (default: a real
+        client for :attr:`bluefors_edit`). ``temperature_source``: the panel whose poller the
+        temperature plot follows (default: a plot with its own poller, not started)."""
         super().__init__(parent)
         self.setObjectName("central")
         self.core_factory = core_factory
+        self.bluefors_factory = bluefors_factory or (
+            lambda: BlueforsClient(self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL))
+        self._temperature_source = temperature_source
         self.drivers: dict[int, ZurichUHF] = {}
         self.run: ZurichRun | None = None
         self.last_run: ZurichRun | None = None
@@ -477,6 +528,12 @@ class ZurichPanel(QWidget):
         b.saved.connect(self._on_saved)
         b.settings.connect(lambda ch, s: self.routes[ch].show_settings(s))
         b.finished.connect(self._on_finished)
+        b.segment_plot.connect(self._on_segment_plot)
+        self._png_renderer: TracePngRenderer | None = None
+        self._png_counts: dict[int, int] = {}
+        self._settings: QSettings | None = None
+        self.profiles: dict[str, dict] = {}
+        self._devices_searched = False
 
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -524,6 +581,19 @@ class ZurichPanel(QWidget):
         row = QHBoxLayout()
         row.addWidget(self.connect_button)
         row.addWidget(self.disconnect_button)
+        conn.body.addLayout(row)
+        self.read_labone_button = QPushButton("Read LabOne")
+        self.read_labone_button.setToolTip("Read and check every enabled route against LabOne "
+                                           "(the original's Read LabOne)")
+        self.read_labone_button.clicked.connect(self.read_all_routes)
+        self.read_trace_button = QPushButton("Read trace")
+        self.read_trace_button.setToolTip(
+            "Show the last LabOne sweeper trace of each enabled route, including a sweep "
+            "stopped part-way; Save CSV / Save PNG then save it")
+        self.read_trace_button.clicked.connect(self.read_trace)
+        row = QHBoxLayout()
+        row.addWidget(self.read_labone_button)
+        row.addWidget(self.read_trace_button)
         conn.body.addLayout(row)
         self.connected_lamp = Lamp("Connected")
         conn.body.addWidget(self.connected_lamp)
@@ -581,6 +651,13 @@ class ZurichPanel(QWidget):
         self.restore_check.setToolTip("Write the output amplitude each route had before the run "
                                       "back when it ends")
         run.body.addWidget(self.restore_check)
+        alarm_row = QHBoxLayout()
+        self.alarm_check = QCheckBox("Beep when the run ends, for")
+        self.alarm_check.toggled.connect(lambda *_: self._update_controls())
+        self.alarm_box = number_box(2.0, 0.05, 600, 1, "s")
+        alarm_row.addWidget(self.alarm_check)
+        alarm_row.addWidget(self.alarm_box, 1)
+        run.body.addLayout(alarm_row)
         lay.addWidget(run)
 
         # --- saving -----------------------------------------------------------
@@ -608,8 +685,22 @@ class ZurichPanel(QWidget):
         self.log_with_data_check = QCheckBox("Log file next to each CSV")
         self.log_with_data_check.setChecked(True)
         self.live_graph_check = QCheckBox("Live graph (partial sweeps)")
-        for w in (self.save_csv_check, self.log_with_data_check, self.live_graph_check):
+        self.save_png_check = QCheckBox("Save plots during sweep (PNG per segment)")
+        self.save_png_check.setToolTip(
+            "One PNG for every segment at every power, saved as it is measured, next to the "
+            "CSVs (the original's \"Plots during sweep\"). Amplitude axis as in the plot.")
+        for w in (self.save_csv_check, self.log_with_data_check, self.live_graph_check,
+                  self.save_png_check):
             save.body.addWidget(w)
+        self.bluefors_check = QCheckBox("Log Bluefors temperatures")
+        self.bluefors_check.setChecked(True)
+        self.bluefors_check.setToolTip("Read the fridge temperatures when each sweep pass ends and "
+                                       "save them with its CSV and in a per-run temperature log")
+        self.bluefors_check.toggled.connect(lambda *_: self._update_controls())
+        self.bluefors_edit = QLineEdit(config.BLUEFORS_BASE_URL)
+        self.bluefors_edit.setToolTip("Bluefors URL, shared with the ZNB tab")
+        save.body.addWidget(self.bluefors_check)
+        save.body.addWidget(self.bluefors_edit)
         lay.addWidget(save)
 
         # --- buttons ------------------------------------------------------------
@@ -633,6 +724,29 @@ class ZurichPanel(QWidget):
         for w in (self.save_csv_button, self.save_png_button, self.open_folder_button):
             row.addWidget(w)
         lay.addLayout(row)
+
+        # --- named profiles (the original's "Defaults") ---------------------------
+        prof = Card("Profiles")
+        self.profile_combo = QComboBox()
+        self.profile_combo.setToolTip("Saved sets of all the settings on this tab")
+        self.profile_name_edit = QLineEdit()
+        self.profile_name_edit.setPlaceholderText("name for Save")
+        self.profile_save_button = QPushButton("Save")
+        self.profile_save_button.clicked.connect(lambda: self.save_profile())
+        self.profile_load_button = QPushButton("Load")
+        self.profile_load_button.clicked.connect(lambda: self.load_profile())
+        self.profile_delete_button = QPushButton("Delete")
+        self.profile_delete_button.clicked.connect(lambda: self.delete_profile())
+        row = QHBoxLayout()
+        row.addWidget(self.profile_name_edit, 1)
+        row.addWidget(self.profile_save_button)
+        prof.body.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(self.profile_combo, 1)
+        row.addWidget(self.profile_load_button)
+        row.addWidget(self.profile_delete_button)
+        prof.body.addLayout(row)
+        lay.addWidget(prof)
         lay.addStretch(1)
 
         scroll = QScrollArea()
@@ -653,7 +767,10 @@ class ZurichPanel(QWidget):
             self.route_tabs.addTab(tab, f"Sweep {idx}")
         self.route_tabs.currentChanged.connect(lambda *_: self._replot())
 
-        plot_card = Card("Selected sweep trace")
+        plot_body = QWidget()
+        plot_lay = QVBoxLayout(plot_body)
+        plot_lay.setContentsMargins(0, 0, 0, 0)
+        plot_lay.setSpacing(8)
         head = QHBoxLayout()
         self.showing_label = QLabel("Showing Sweep 1", objectName="metricLabel")
         self.amp_mode_combo = _combo(("Linear", "Log", "dB"), "Linear")
@@ -661,7 +778,7 @@ class ZurichPanel(QWidget):
         head.addWidget(self.showing_label, 1)
         head.addWidget(QLabel("Amplitude", objectName="metricLabel"))
         head.addWidget(self.amp_mode_combo)
-        plot_card.body.addLayout(head)
+        plot_lay.addLayout(head)
         self.graphics = pg.GraphicsLayoutWidget()
         self.amp_plot = self.graphics.addPlot(row=0, col=0)
         self.phase_plot = self.graphics.addPlot(row=1, col=0)
@@ -673,17 +790,40 @@ class ZurichPanel(QWidget):
         self.phase_plot.setLabel("left", "Phase (deg)")
         self.legend = self.amp_plot.addLegend(offset=(-10, 10), labelTextSize="8pt")
         self.plot_title = QLabel("No data yet", objectName="metricLabel")
-        plot_card.body.addWidget(self.graphics, 1)
-        plot_card.body.addWidget(self.plot_title)
+        plot_lay.addWidget(self.graphics, 1)
+        plot_lay.addWidget(self.plot_title)
+
+        if self._temperature_source is not None:
+            self.temperature_panel = TemperaturePanel(source=self._temperature_source,
+                                                      compact=True)
+        else:
+            self.temperature_panel = TemperaturePanel(self.bluefors_factory, compact=True)
+        # Like the ZNB tab: only one of the two is expanded at a time.
+        self.views = Accordion()
+        self.sweep_section = self.views.add_section("Selected sweep trace  (Ctrl+1)", plot_body)
+        self.temperature_section = self.views.add_section("Flange temperatures  (Ctrl+2)",
+                                                          self.temperature_panel)
+        self.temperature_panel.updated.connect(
+            lambda: self.temperature_section.set_summary(self.temperature_panel.summary()))
+        self.temperature_section.set_summary(self.temperature_panel.summary())
 
         top = QSplitter(Qt.Horizontal)
         top.addWidget(self.route_tabs)
-        top.addWidget(plot_card)
+        top.addWidget(self.views)
         top.setStretchFactor(0, 5)
         top.setStretchFactor(1, 4)
         top.setChildrenCollapsible(False)
 
         log_card = Card("Log")
+        log_buttons = QHBoxLayout()
+        log_buttons.addStretch(1)
+        self.save_log_button = QPushButton("Save log")
+        self.save_log_button.clicked.connect(lambda: self.save_log())
+        self.clear_log_button = QPushButton("Clear")
+        self.clear_log_button.clicked.connect(self.log_view_clear)
+        log_buttons.addWidget(self.save_log_button)
+        log_buttons.addWidget(self.clear_log_button)
+        log_card.body.addLayout(log_buttons)
         self.log_view = QPlainTextEdit(readOnly=True)
         self.log_view.setMaximumBlockCount(5000)
         mono = QFont("Consolas")
@@ -732,8 +872,14 @@ class ZurichPanel(QWidget):
                   self.repeat_spectra_check, self.cycle_limit_check, self.restore_check,
                   self.data_dir_edit, self.browse_button, self.file_text_edit,
                   self.operator_edit, self.save_csv_check, self.log_with_data_check,
-                  self.live_graph_check):
+                  self.live_graph_check, self.bluefors_check, self.save_png_check,
+                  self.alarm_check, self.profile_save_button, self.profile_load_button,
+                  self.profile_delete_button, self.profile_combo, self.profile_name_edit):
             w.setEnabled(idle)
+        self.alarm_box.setEnabled(idle and self.alarm_check.isChecked())
+        self.read_labone_button.setEnabled(idle and connected)
+        self.read_trace_button.setEnabled(idle and connected)
+        self.bluefors_edit.setEnabled(idle and self.bluefors_check.isChecked())
         self.cycles_box.setEnabled(idle and self.cycle_limit_check.isChecked())
         self.kinetics_widget.setVisible(self.mode() == "kinetics")
         self.save_csv_button.setEnabled(idle and self.last_run is not None)
@@ -753,6 +899,8 @@ class ZurichPanel(QWidget):
             log_with_data=self.log_with_data_check.isChecked(),
             live_graph=self.live_graph_check.isChecked(),
             restore_amplitude=self.restore_check.isChecked(),
+            save_png=self.save_png_check.isChecked(),
+            amp_mode=self.amp_mode_combo.currentText(),
             data_dir=Path(self.data_dir_edit.text().strip() or "UHF_data"),
             file_text=self.file_text_edit.text().strip(),
             operator=self.operator_edit.text().strip(),
@@ -862,6 +1010,50 @@ class ZurichPanel(QWidget):
         if self.is_connected and not self.is_running:
             self._read_route(idx)
 
+    def read_all_routes(self) -> None:
+        """Read LabOne for every enabled route (the original's Read LabOne button)."""
+        if not self.is_connected or self.is_running:
+            return
+        for idx, tab in self.routes.items():
+            if tab.enabled:
+                self._read_route(idx)
+
+    def read_trace(self) -> None:
+        """Show the last sweeper trace each enabled route's LabOne session holds (the
+        original's Read Trace). After a Stop this is the part of the sweep that was measured.
+        Save CSV / Save PNG then save it."""
+        if not self.is_connected or self.is_running:
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        for idx, tab in self.routes.items():
+            if not tab.enabled:
+                continue
+            trace = getattr(self.drivers.get(idx), "last_sweeper_trace", None)
+            if not trace:
+                self._log(idx, "No sweeper trace in this session yet. Run a sweep first; "
+                               "traces taken in LabOne's own UI are not shared.")
+                continue
+            ch = ChannelConfig(idx, tab.route(), freq_unit=tab.unit_combo.currentText(),
+                               folder=tab.folder_edit.text().strip(),
+                               file_text=tab.file_text_edit.text().strip())
+            result = result_from_sweeper_trace(ch, trace, stamp)
+            self.results[idx] = result
+            n = result.traces[1][0].freq_hz.size
+            self._log(idx, f"Read trace: {n} points, {format_frequency(result.plans[0].start_hz)}"
+                           f" to {format_frequency(result.plans[0].stop_hz)}.")
+        self._replot()
+        self._update_controls()
+
+    def _on_segment_plot(self, idx: int, path, plot: SegmentPlot) -> None:
+        try:
+            if self._png_renderer is None:
+                self._png_renderer = TracePngRenderer()
+            self._png_renderer.render(path, plot.title, plot.trace, plot.freq_unit, plot.amp_mode)
+            self._png_counts[idx] = self._png_counts.get(idx, 0) + 1
+            log.info("[Sweep%d] Saved %s", idx, path)
+        except Exception as exc:
+            self._log(idx, f"Option {plot.trace.option} plot save failed: {exc}")
+
     # ------------------------------------------------------------------ run
     def start_run(self) -> None:
         if self.is_running or not self.is_connected:
@@ -869,7 +1061,9 @@ class ZurichPanel(QWidget):
         try:
             channels = [tab.config() for tab in self.routes.values() if tab.enabled]
             run = self.run_config()
-            zrun = ZurichRun(self.drivers, channels, run, self.bridge)
+            zrun = ZurichRun(self.drivers, channels, run, self.bridge,
+                             bluefors_factory=self.bluefors_factory
+                             if self.bluefors_check.isChecked() else None)
         except ValueError as exc:
             self._warn("Invalid Zurich sweep settings", str(exc))
             return
@@ -878,6 +1072,7 @@ class ZurichPanel(QWidget):
             self.routes[ch.index].set_progress(0, "Starting…")
         self.run = zrun
         self.last_run = zrun
+        self._png_counts = {}
         self._log(0, f"Run {zrun.run_id} started: {run.mode}"
                      f"{', power sweep' if run.power_sweep else ''} on "
                      + ", ".join(ch.label for ch in channels))
@@ -898,7 +1093,31 @@ class ZurichPanel(QWidget):
             text = {"complete": "Complete", "stopped": "Stopped", "error": "Error"}.get(outcome,
                                                                                          outcome)
             self.routes[idx].status_label.setText(text)
+        for idx, n in sorted(self._png_counts.items()):
+            self._log(idx, f"Saved {n} segment plot(s) (PNG).")
         self._update_controls()
+        if self.alarm_check.isChecked():
+            self.play_alarm(self.alarm_box.value())
+
+    def play_alarm(self, seconds: float) -> None:
+        """Beep for ``seconds`` (880 Hz pulses, as the original), without blocking the GUI."""
+        try:
+            import winsound
+        except ImportError:
+            from PySide6.QtWidgets import QApplication
+            QApplication.beep()
+            return
+
+        def beep() -> None:
+            end = time.monotonic() + max(0.05, seconds)
+            while time.monotonic() < end:
+                try:
+                    winsound.Beep(880, max(40, min(180, int((end - time.monotonic()) * 1000))))
+                except Exception:
+                    return
+                time.sleep(0.08)
+
+        threading.Thread(target=beep, name="zurich-alarm", daemon=True).start()
 
     def wait_for_run(self, timeout_s: float = 30.0) -> bool:
         """Block until the run thread has ended (used on shutdown)."""
@@ -973,10 +1192,31 @@ class ZurichPanel(QWidget):
             return np.where(a > 0, a, np.nan)
         return a
 
+    def _runner_for(self, idx: int) -> ChannelRunner:
+        """A runner to name and write files for route ``idx`` outside a run."""
+        tab = self.routes[idx]
+        ch = ChannelConfig(idx, tab.route(), freq_unit=tab.unit_combo.currentText(),
+                           direction=tab.direction_combo.currentText(),
+                           power_unit=tab.power_unit_combo.currentText(),
+                           power_mode=tab.power_mode_combo.currentText(),
+                           folder=tab.folder_edit.text().strip(),
+                           file_text=tab.file_text_edit.text().strip())
+        return ChannelRunner(self.drivers.get(idx), ch, self.run_config(), threading.Event(),
+                             self.bridge, run_id=datetime.now().strftime("%Y%m%d-%H%M%S"))
+
     def save_csv(self) -> None:
+        read = {idx: r for idx, r in self.results.items()
+                if r.label == "Read Trace" and self.routes[idx].enabled}
+        for idx, result in read.items():
+            try:
+                self._runner_for(idx).save_result(result)
+            except Exception as exc:
+                self._warn("Could not save CSV", str(exc))
         if self.last_run is None:
             return
         for idx, runner in self.last_run.runners.items():
+            if idx in read:
+                continue
             result = runner.last_result
             if result is None or not result.has_data():
                 self._log(idx, "Nothing to save yet.")
@@ -1022,12 +1262,39 @@ class ZurichPanel(QWidget):
         if echo:
             log.info("%s%s", prefix, message)
 
+    def log_view_clear(self) -> None:
+        self.log_view.clear()
+
+    def save_log(self, path: str | Path | None = None) -> Path | None:
+        """Write the log shown to a text file (the original's Save Log)."""
+        if path is None:
+            default = (Path(self.data_dir_edit.text().strip() or "UHF_data")
+                       / f"zurich_uhf_log_{datetime.now():%Y%m%d-%H%M%S}.txt")
+            path, _ = QFileDialog.getSaveFileName(self, "Save log", str(default),
+                                                  "Text (*.txt);;All files (*)")
+            if not path:
+                return None
+        path = Path(path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.log_view.toPlainText() + "\n", encoding="utf-8")
+        except OSError as exc:
+            self._warn("Could not save the log", str(exc))
+            return None
+        self._log(0, f"Log saved: {path}")
+        return path
+
     def _warn(self, title: str, text: str) -> None:
         self._log(0, f"{title}: {text}")
         QMessageBox.warning(self, title, text)
 
     def save_state(self, settings: QSettings) -> None:
-        values = {
+        settings.setValue("zurich/state", json.dumps(self.get_state()))
+        settings.setValue("zurich/profiles", json.dumps(self.profiles))
+
+    def get_state(self) -> dict:
+        """All the settings on the tab: what is remembered, and what a profile holds."""
+        return {
             "host": self.host_edit.text().strip(), "port": int(self.port_box.value()),
             "api": self.api_combo.currentText(), "interface": self.interface_combo.currentText(),
             "device": self.device_combo.currentText(), "mode": self.mode(),
@@ -1041,12 +1308,22 @@ class ZurichPanel(QWidget):
             "save_csv": self.save_csv_check.isChecked(),
             "log_with_data": self.log_with_data_check.isChecked(),
             "live_graph": self.live_graph_check.isChecked(),
+            "bluefors": self.bluefors_check.isChecked(),
+            "view": self.views.current(),
             "amp_mode": self.amp_mode_combo.currentText(),
+            "save_png": self.save_png_check.isChecked(),
+            "alarm": self.alarm_check.isChecked(), "alarm_s": self.alarm_box.value(),
             "routes": {str(i): tab.to_state() for i, tab in self.routes.items()},
         }
-        settings.setValue("zurich/state", json.dumps(values))
 
     def restore_state(self, settings: QSettings) -> None:
+        self._settings = settings
+        try:
+            self.profiles = dict(json.loads(settings.value("zurich/profiles") or "{}"))
+        except (TypeError, ValueError) as exc:
+            log.warning("Ignoring saved Zurich profiles: %s", exc)
+            self.profiles = {}
+        self._refresh_profile_combo()
         raw = settings.value("zurich/state")
         if not raw:
             return
@@ -1055,6 +1332,10 @@ class ZurichPanel(QWidget):
         except (TypeError, ValueError) as exc:
             log.warning("Ignoring saved Zurich settings: %s", exc)
             return
+        self.apply_state(d)
+
+    def apply_state(self, d: dict) -> None:
+        """Set the tab from :meth:`get_state` output (saved settings or a profile)."""
         try:
             self.host_edit.setText(str(d.get("host") or "localhost"))
             self.port_box.setValue(float(d.get("port", 8004)))
@@ -1071,23 +1352,89 @@ class ZurichPanel(QWidget):
                                ("cycle_limit", self.cycle_limit_check),
                                ("restore", self.restore_check), ("save_csv", self.save_csv_check),
                                ("log_with_data", self.log_with_data_check),
-                               ("live_graph", self.live_graph_check)):
+                               ("live_graph", self.live_graph_check),
+                               ("bluefors", self.bluefors_check),
+                               ("save_png", self.save_png_check), ("alarm", self.alarm_check)):
                 if key in d:
                     check.setChecked(bool(d[key]))
             for key, box in (("dwell_s", self.dwell_box), ("wait_s", self.wait_box),
-                             ("cycles", self.cycles_box)):
+                             ("cycles", self.cycles_box), ("alarm_s", self.alarm_box)):
                 if key in d:
                     box.setValue(float(d[key]))
             if d.get("data_dir"):
                 self.data_dir_edit.setText(str(d["data_dir"]))
             self.file_text_edit.setText(str(d.get("file_text") or ""))
             self.operator_edit.setText(str(d.get("operator") or ""))
+            if d.get("view") in (0, 1):
+                self.views.set_current(int(d["view"]))
             for i, tab in self.routes.items():
                 if str(i) in d.get("routes", {}):
                     tab.from_state(d["routes"][str(i)])
         except Exception as exc:  # a bad value must not stop the app from opening
             log.warning("Could not restore some Zurich settings: %s", exc)
         self._update_controls()
+
+    # ------------------------------------------------------------------ profiles
+    def _refresh_profile_combo(self, current: str | None = None) -> None:
+        current = current if current is not None else self.profile_combo.currentText()
+        self.profile_combo.clear()
+        self.profile_combo.addItems(sorted(self.profiles))
+        if current in self.profiles:
+            self.profile_combo.setCurrentText(current)
+
+    def _store_profiles(self) -> None:
+        if self._settings is not None:
+            self._settings.setValue("zurich/profiles", json.dumps(self.profiles))
+            self._settings.sync()
+
+    def save_profile(self, name: str | None = None) -> str | None:
+        """Save every setting on the tab under ``name`` (the original's Defaults → Save)."""
+        from ..zurich.units import sanitize_filename
+        name = sanitize_filename((name if name is not None else
+                                  self.profile_name_edit.text().strip()
+                                  or self.profile_combo.currentText()) or "")
+        if not name:
+            self._log(0, "Type a name for the profile first.")
+            return None
+        self.profiles[name] = self.get_state()
+        self._store_profiles()
+        self._refresh_profile_combo(name)
+        self.profile_name_edit.clear()
+        self._log(0, f"Profile saved: {name}")
+        return name
+
+    def load_profile(self, name: str | None = None) -> bool:
+        name = name if name is not None else self.profile_combo.currentText()
+        if self.is_running or name not in self.profiles:
+            return False
+        self.apply_state(self.profiles[name])
+        self._log(0, f"Profile loaded: {name}")
+        return True
+
+    def delete_profile(self, name: str | None = None, confirm: bool = True) -> bool:
+        name = name if name is not None else self.profile_combo.currentText()
+        if name not in self.profiles:
+            return False
+        if confirm and QMessageBox.question(self, "Delete profile",
+                                            f"Delete the profile '{name}'?") != QMessageBox.Yes:
+            return False
+        del self.profiles[name]
+        self._store_profiles()
+        self._refresh_profile_combo()
+        self._log(0, f"Profile deleted: {name}")
+        return True
+
+    # ------------------------------------------------------------------ first show
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().showEvent(event)
+        if not self._devices_searched:
+            # Like the original: look for devices shortly after the tab first appears.
+            self._devices_searched = True
+            QTimer.singleShot(200, self._initial_device_search)
+
+    def _initial_device_search(self) -> None:
+        if not self.is_connected and not self.is_running:
+            self.refresh_devices()
 
     def shutdown(self, timeout_s: float = 30.0) -> None:
         if self.run is not None:
@@ -1097,3 +1444,4 @@ class ZurichPanel(QWidget):
         for d in self.drivers.values():
             d.disconnect()
         self.drivers = {}
+        self.temperature_panel.shutdown()

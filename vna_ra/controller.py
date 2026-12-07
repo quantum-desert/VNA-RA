@@ -269,6 +269,9 @@ class _Run:
     passes: int = 0
     sweep_index: int = 0
     completed_sweeps: int = 0
+    #: Start (clock) and expected length (instrument sweep time) of the current sweep.
+    sweep_t0: float | None = None
+    sweep_s: float | None = None
     total_mb: float = 0.0
     history: list[tuple[float, float]] = field(default_factory=list)  # (hours, cumulative MB)
 
@@ -446,6 +449,7 @@ class SweepController:
         lines.append("Measuring: " + ", ".join(self.traces))
         self.listener.on_message(lines)
         self.vna.start_single_sweep()
+        run.sweep_t0, run.sweep_s = self.clock(), sweep_s
         self.listener.on_sweeping(True)
         self._set_state(State.WAIT_SWEEP_DONE)
 
@@ -628,7 +632,7 @@ class SweepController:
             total = len(run.steps)
             unit = "windows" if s.split_sweep and not s.power_sweep else "sweeps"
             remaining = f"{max(0, total - run.completed_sweeps)} {unit}"
-            raw = 100.0 * run.completed_sweeps / total
+            raw = 100.0 * (run.completed_sweeps + self._sweep_fraction(run)) / total
         else:
             remaining = format_hms(max(0.0, s.runtime_s - elapsed))
             raw = 100.0 * elapsed / s.runtime_s
@@ -639,6 +643,20 @@ class SweepController:
         return RunStatus(state=self.state, elapsed_s=elapsed, elapsed_text=format_hms(elapsed),
                          remaining_text=remaining, percent=percent, sweep_index=self.sweep_index,
                          indeterminate=s.repeats_forever and self.is_running)
+
+    def _sweep_fraction(self, run: _Run) -> float:
+        """How far the sweep under way is (0..0.99), from the instrument's sweep time.
+
+        Without it a single sweep (or each window / power level) would sit at the same
+        percentage until it is saved. The last 1 % is left for reading and saving.
+        """
+        if self.state is State.READ_SAVE:
+            return 0.99
+        if self.state is not State.WAIT_SWEEP_DONE or run.sweep_t0 is None:
+            return 0.0
+        if not run.sweep_s or run.sweep_s <= 0:
+            return 0.0
+        return min(0.99, max(0.0, (self.clock() - run.sweep_t0) / run.sweep_s))
 
     def _emit_status(self) -> None:
         self.listener.on_status(self.status())

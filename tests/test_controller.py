@@ -440,3 +440,33 @@ def test_run_file_survives_error(vna, sim, tmp_path, clock, wallclock):
     assert not ctrl.is_running
     info, rows = read_run_log(run_logs(tmp_path)[0])
     assert info["End Reason"].startswith("Error") and len(rows) == len(rec.saved)
+
+
+# ------------------------------------------------------------------ progress during a sweep
+def test_single_sweep_progress_moves_while_sweeping(vna, tmp_path, clock, wallclock):
+    """A one-sweep run used to sit at 0 % until the sweep was saved."""
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, single=True, points=1001)
+    ctrl.start()
+    ctrl.tick()  # START_SWEEP -> WAIT_SWEEP_DONE; the simulated sweep takes 1 s
+    assert ctrl.state is State.WAIT_SWEEP_DONE
+    assert ctrl.status().percent == 0
+    clock.advance(0.5)
+    assert ctrl.status().percent == 50
+    clock.advance(5)  # sweep overran its expected time: held below 100 until saved
+    assert ctrl.status().percent == 99
+    run_to_end(ctrl, clock)
+    assert ctrl.status().percent == 100
+
+
+def test_split_sweep_progress_counts_the_window_under_way(vna, tmp_path, clock, wallclock):
+    ctrl, rec = make(vna, tmp_path, clock, wallclock, split_sweep=True, window_hz=3.5e6,
+                     points=1001)
+    ctrl.start()
+    ctrl.tick()
+    clock.advance(1.0)
+    ctrl.tick()  # sweep done -> READ_SAVE
+    ctrl.tick()  # saved window 1 -> START_SWEEP
+    ctrl.tick()  # window 2 under way
+    assert ctrl.state is State.WAIT_SWEEP_DONE
+    clock.advance(0.5)
+    assert ctrl.status().percent == 75
