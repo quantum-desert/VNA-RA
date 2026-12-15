@@ -56,7 +56,9 @@ RATE_TOLERANCE = 2e-3
 #: Above this, writing CSV may not keep up on a slow disk (a warning only).
 HIGH_RATE = 15e3
 #: Rough size of one CSV row, for the disk-space estimate.
-BYTES_PER_ROW = 190
+BYTES_PER_ROW = 215
+#: Bluefors channels written on every row, after the amplitude (latest reading held).
+ROW_TEMPERATURE_CHANNELS = (5, 6)
 
 
 def supported_rates(clockbase: float = CLOCKBASE_HZ) -> list[float]:
@@ -342,6 +344,8 @@ CSV_COLUMNS: tuple[tuple[str, str], ...] = (
     ("Time_s", "%.9f"),
     ("Frequency_Hz", "%.6f"),
     ("Amplitude_R_Vrms", "%.10g"),
+    ("C5_Temperature_K", "%s"),
+    ("C6_Temperature_K", "%s"),
     ("Theta_deg", "%.8g"),
     ("X_Vrms", "%.10g"),
     ("Y_Vrms", "%.10g"),
@@ -359,7 +363,9 @@ CSV_COLUMNS: tuple[tuple[str, str], ...] = (
 COLUMN_NOTE = (
     "Time_s: seconds since the first sample of the run, from the instrument clock "
     "(continues across files). Frequency_Hz: demodulator (oscillator) frequency, which the "
-    "PLL controls. Amplitude_R_Vrms = sqrt(X^2+Y^2). Theta_deg = atan2(Y, X), the phase the "
+    "PLL controls. Amplitude_R_Vrms = sqrt(X^2+Y^2). C5_Temperature_K, C6_Temperature_K: "
+    "Bluefors channels 5 and 6, the latest reading (taken every Bluefors interval, so the "
+    "value repeats between readings; NaN if logging is off or the read failed). Theta_deg = atan2(Y, X), the phase the "
     "PLL locks. Shift_Hz = Frequency_Hz - PID center (blank if the PID does not drive this "
     "demodulator's oscillator). Osc_Phase_rad: the sample's oscillator phase, not the "
     "demodulated phase. Timestamp_ticks: instrument clock ticks (clock base). Unix_time_s: "
@@ -793,6 +799,8 @@ class PllRecorder:
                  f"{self.cfg.rollover_rows} rows.")
         if self.bluefors is not None:
             self._read_temperatures()
+        else:
+            self.log("Bluefors logging is off: the C5/C6 temperature columns will be NaN.")
         self._check_disk(force=True)
 
     def _read_settings(self) -> None:
@@ -908,6 +916,10 @@ class PllRecorder:
             "PLL_locked": [("1" if self.locked else "0") if self.is_pll and self.locked is not None
                            else ""] * n,
         }
+        with self._lock:
+            temps = {rd.channel: rd.temperature_k for rd in self.readings or []}
+        for ch in ROW_TEMPERATURE_CHANNELS:
+            cols[f"C{ch}_Temperature_K"] = [temperature_value(temps.get(ch))] * n
         fmts = {}
         if self.shift_applies:
             cols["Shift_Hz"] = freq - float(self.pid_info["center"])

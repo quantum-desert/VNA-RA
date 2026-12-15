@@ -204,7 +204,9 @@ def test_recording_columns_rate_and_metadata(lab, fclock, tmp_path):
     assert len(files) == 1
     meta, header, rows = read_part(files[0])
     assert header == [name for name, _ in CSV_COLUMNS]
-    assert header[:3] == ["Time_s", "Frequency_Hz", "Amplitude_R_Vrms"]
+    assert header[:5] == ["Time_s", "Frequency_Hz", "Amplitude_R_Vrms", "C5_Temperature_K",
+                          "C6_Temperature_K"]
+    assert {r[3] for r in rows} == {r[4] for r in rows} == {"NaN"}  # Bluefors logging off
     t = column(rows, header, "Time_s")
     assert t[0] == 0 and np.diff(t) == pytest.approx(1 / R_13, abs=2e-9)
     assert len(rows) == pytest.approx(60 * R_13, abs=8)
@@ -354,21 +356,38 @@ def test_temperatures_logged(lab, fclock, tmp_path):
 
     class Fridge:
         base_url = "http://fridge"
-        channels = (("c1", 1), ("c6", 6))
+        channels = (("c1", 1), ("c5", 5), ("c6", 6))
+        c6 = iter([0.012, 0.0135])
 
         def read_all(self):
-            return [ChannelReading(1, "c1", 3.1), ChannelReading(6, "c6", 0.012)]
+            return [ChannelReading(1, "c1", 3.1), ChannelReading(5, "c5", math.nan),
+                    ChannelReading(6, "c6", next(self.c6, 0.0135))]
 
-    cfg = RecordConfig(data_dir=tmp_path, rate=R_13, duration_s=5, reconnect_delays_s=(0.0,))
+    cfg = RecordConfig(data_dir=tmp_path, rate=R_13, duration_s=12, reconnect_delays_s=(0.0,),
+                       temperature_interval_s=3600)  # the thread does not read again
     ev = Events()
     rec = PllRecorder(lambda: driver_for(lab), cfg, ev, bluefors=Fridge(), clock=fclock)
+    original = ev.on_data
+
+    def second_reading(t, f, a):  # what the temperature thread does every interval
+        original(t, f, a)
+        if len(ev.data) == 10:
+            rec._read_temperatures()
+    ev.on_data = second_reading
     rec.start()
     assert rec.join(60)
-    meta = read_part(parts(rec)[0])[0]
+    meta, header, rows = read_part(parts(rec)[0])
     assert meta["C6 Temperature_K"] == "0.012" and meta["Bluefors logging"] == "True"
+    i5, i6 = header.index("C5_Temperature_K"), header.index("C6_Temperature_K")
+    assert (i5, i6) == (3, 4)
+    assert {r[i5] for r in rows} == {"NaN"}  # unreadable channel
+    c6 = [r[i6] for r in rows]
+    assert c6[0] == "0.012" and c6[-1] == "0.0135"  # latest reading, held between reads
+    assert c6.index("0.0135") > 10
     with rec.temperature_path.open(encoding="utf-8") as fh:
         rows = list(csv.reader(fh))
-    assert rows[0][-2:] == ["C1_Temperature_K", "C6_Temperature_K"] and rows[1][-1] == "0.012"
+    assert rows[0][-3:] == ["C1_Temperature_K", "C5_Temperature_K", "C6_Temperature_K"]
+    assert [r[-1] for r in rows[1:]] == ["0.012", "0.0135"]
 
 
 def test_csv_keeps_up_at_1_7k(lab, fclock, tmp_path):

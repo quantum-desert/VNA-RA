@@ -263,13 +263,14 @@ option off, the run stops instead.
 * `<run>_PLL_Demod<n>_log.txt`: everything the recording logged (gaps, lock changes, reconnections, new files).
 * `<run>_PLL_Demod<n>_temperatures.csv`: Bluefors temperatures every *N* s (if logging is on).
 
-Columns (one row per demodulator sample):
+Columns (one row per demodulator sample; time, frequency, amplitude, then the two fridge temperatures):
 
 | Column | Meaning |
 |---|---|
 | `Time_s` | seconds since the run's first sample, from the instrument clock (continues across files) |
 | `Frequency_Hz` | demodulator / oscillator frequency, which the PLL drives |
 | `Amplitude_R_Vrms` | R = √(X² + Y²) |
+| `C5_Temperature_K`, `C6_Temperature_K` | Bluefors channels 5 and 6: the latest reading, held until the next one (every *N* s, as set by *Log Bluefors temperatures every*); `NaN` if logging is off or a read failed |
 | `Theta_deg` | atan2(Y, X), the phase the PLL locks |
 | `X_Vrms`, `Y_Vrms` | demodulator X and Y |
 | `Shift_Hz` | Frequency − PID center (blank if the PID does not drive this demodulator's oscillator) |
@@ -286,8 +287,8 @@ are counted from the timestamps and logged, and so is LabOne's own data-loss fla
 data server is retried until Stop (1 s, 2 s, 5 s … then every minute), and the data continues in a new file.
 The run stops cleanly if the data disk has less than 2 GB free, with a warning below 4 GB; the free space and
 how many days it holds are logged at the start. *Keep the PC awake while recording* (on by default) stops
-Windows from sleeping. The size estimate under *Rate* is about 190 bytes per row: about 9 MB/h at 13.41 Sa/s
-and 1.2 GB/h (28 GB/day) at 1.717 kSa/s.
+Windows from sleeping. The size estimate under *Rate* is about 215 bytes per row: about 10 MB/h at 13.41 Sa/s
+and 1.3 GB/h (32 GB/day) at 1.717 kSa/s.
 
 ## CSV format
 

@@ -415,8 +415,10 @@ class PllPanel(QWidget):
         brow = QHBoxLayout()
         self.bluefors_check = QCheckBox("Log Bluefors temperatures every")
         self.bluefors_check.setChecked(True)
-        self.bluefors_check.setToolTip("Bluefors URL as on the ZNB tab. Saved in each file's "
-                                       "metadata and in <run>_temperatures.csv")
+        self.bluefors_check.setToolTip("Bluefors URL as on the ZNB tab. C5 and C6 go in the "
+                                       "C5/C6_Temperature_K columns of every row (latest "
+                                       "reading); all channels go in each file's metadata and "
+                                       "in <run>_temperatures.csv")
         self.bluefors_check.toggled.connect(lambda *_: self._update_controls())
         self.temp_interval_box = number_box(60, 5, 3600, 0, "s")
         brow.addWidget(self.bluefors_check)
