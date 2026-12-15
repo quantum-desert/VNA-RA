@@ -168,7 +168,11 @@ with `_incomplete` added for a sweep cut short. The log says how many were saved
 
 * *Beep when the run ends, for N s* sounds an alarm when a run finishes, however it ends.
 * **Profiles** (below Start/Stop) save the whole tab (connection, routes, segments, mode, data fields) under a
-  name, and load or delete it later. They are kept in `VNA-RA.ini` under `zurich/profiles`.
+  name, and load or delete it later. Each profile is a file, `<Save folder>\Profiles\<name>.json`, so it stays
+  with the data it was used for and can be copied to another folder or PC. The list shows the profiles in the
+  current save folder and follows it when the folder changes. Loading a profile also sets its save folder.
+  Profiles saved by an earlier version in `VNA-RA.ini` (`zurich/profiles`) are moved to the save folder the first
+  time the app starts.
 * **Save log** writes the log pane to a text file; **Clear** empties it.
 
 **Fridge temperatures.** As on the ZNB tab, *Log Bluefors temperatures* (on by default) reads channels 1, 2, 5
@@ -202,7 +206,7 @@ Differences from the stand-alone app:
 * **Error partials.** If a route fails partway, what it measured is saved as `..._error_partial.csv` and the
   amplitude is still restored.
 * **Settings.** The tab's settings (connection, routes, all 40 segment rows, mode and data fields) are remembered
-  in the same `VNA-RA.ini` as the ZNB tab, under `zurich/state`, as well as in the named profiles. **Save PNG**
+  in the same `VNA-RA.ini` as the ZNB tab, under `zurich/state`, as well as in the named profile files. **Save PNG**
   saves the current plot on request; *Save plots during sweep* gives the original's automatic per-segment PNGs.
 * **PNG look.** The per-segment plots are drawn with pyqtgraph instead of matplotlib, so no extra package is
   needed; the content and names are the original's.

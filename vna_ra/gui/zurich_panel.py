@@ -35,6 +35,9 @@ from .temperature import TemperaturePanel
 from .trace_png import TracePngRenderer
 from .widgets import Card, CountBox, Lamp, format_frequency, number_box, parse_frequency
 
+PROFILE_FOLDER = "Profiles"  # inside the save folder: <Save folder>\Profiles\<name>.json
+PROFILE_KIND = "VNA-RA Zurich UHF profile"
+
 log = logging.getLogger(__name__)
 
 #: ``core_factory(simulate)`` -> a ``zhinst.core`` stand-in, or ``None`` for the real one.
@@ -728,7 +731,8 @@ class ZurichPanel(QWidget):
         # --- named profiles (the original's "Defaults") ---------------------------
         prof = Card("Profiles")
         self.profile_combo = QComboBox()
-        self.profile_combo.setToolTip("Saved sets of all the settings on this tab")
+        self.profile_combo.setToolTip("Saved sets of all the settings on this tab, kept as "
+                                      "<Save folder>\\Profiles\\<name>.json")
         self.profile_name_edit = QLineEdit()
         self.profile_name_edit.setPlaceholderText("name for Save")
         self.profile_save_button = QPushButton("Save")
@@ -746,8 +750,18 @@ class ZurichPanel(QWidget):
         row.addWidget(self.profile_load_button)
         row.addWidget(self.profile_delete_button)
         prof.body.addLayout(row)
+        self.profile_folder_label = QLabel("", objectName="metricLabel")
+        self.profile_folder_label.setWordWrap(True)
+        prof.body.addWidget(self.profile_folder_label)
         lay.addWidget(prof)
         lay.addStretch(1)
+        # The list follows the save folder: re-read it shortly after the folder is edited.
+        self._profile_timer = QTimer(self)
+        self._profile_timer.setSingleShot(True)
+        self._profile_timer.setInterval(300)
+        self._profile_timer.timeout.connect(lambda: self.refresh_profiles())
+        self.data_dir_edit.textChanged.connect(lambda _text: self._profile_timer.start())
+        self.refresh_profiles()
 
         scroll = QScrollArea()
         scroll.setWidget(side)
@@ -1290,7 +1304,6 @@ class ZurichPanel(QWidget):
 
     def save_state(self, settings: QSettings) -> None:
         settings.setValue("zurich/state", json.dumps(self.get_state()))
-        settings.setValue("zurich/profiles", json.dumps(self.profiles))
 
     def get_state(self) -> dict:
         """All the settings on the tab: what is remembered, and what a profile holds."""
@@ -1318,21 +1331,14 @@ class ZurichPanel(QWidget):
 
     def restore_state(self, settings: QSettings) -> None:
         self._settings = settings
-        try:
-            self.profiles = dict(json.loads(settings.value("zurich/profiles") or "{}"))
-        except (TypeError, ValueError) as exc:
-            log.warning("Ignoring saved Zurich profiles: %s", exc)
-            self.profiles = {}
-        self._refresh_profile_combo()
         raw = settings.value("zurich/state")
-        if not raw:
-            return
-        try:
-            d = json.loads(raw)
-        except (TypeError, ValueError) as exc:
-            log.warning("Ignoring saved Zurich settings: %s", exc)
-            return
-        self.apply_state(d)
+        if raw:
+            try:
+                self.apply_state(json.loads(raw))
+            except (TypeError, ValueError) as exc:
+                log.warning("Ignoring saved Zurich settings: %s", exc)
+        self._move_ini_profiles(settings)
+        self.refresh_profiles()
 
     def apply_state(self, d: dict) -> None:
         """Set the tab from :meth:`get_state` output (saved settings or a profile)."""
@@ -1375,6 +1381,39 @@ class ZurichPanel(QWidget):
         self._update_controls()
 
     # ------------------------------------------------------------------ profiles
+    def profiles_dir(self) -> Path:
+        """Where profiles are kept: ``Profiles`` in the selected save folder."""
+        return Path(self.data_dir_edit.text().strip() or "UHF_data") / PROFILE_FOLDER
+
+    def profile_path(self, name: str) -> Path:
+        return self.profiles_dir() / f"{name}.json"
+
+    def _read_profiles(self) -> dict[str, dict]:
+        folder = self.profiles_dir()
+        found: dict[str, dict] = {}
+        try:
+            files = sorted(folder.glob("*.json")) if folder.is_dir() else []
+        except OSError as exc:
+            log.warning("Cannot list profiles in %s: %s", folder, exc)
+            return found
+        for f in files:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                log.warning("Ignoring profile %s: %s", f, exc)
+                continue
+            state = d.get("state") if isinstance(d, dict) and "state" in d else d
+            if isinstance(state, dict):
+                found[f.stem] = state
+        return found
+
+    def refresh_profiles(self, current: str | None = None) -> None:
+        """Re-read the profiles in the save folder into the list."""
+        self._profile_timer.stop()
+        self.profiles = self._read_profiles()
+        self._refresh_profile_combo(current)
+        self.profile_folder_label.setText(f"In {self.profiles_dir()}")
+
     def _refresh_profile_combo(self, current: str | None = None) -> None:
         current = current if current is not None else self.profile_combo.currentText()
         self.profile_combo.clear()
@@ -1382,10 +1421,37 @@ class ZurichPanel(QWidget):
         if current in self.profiles:
             self.profile_combo.setCurrentText(current)
 
-    def _store_profiles(self) -> None:
-        if self._settings is not None:
-            self._settings.setValue("zurich/profiles", json.dumps(self.profiles))
-            self._settings.sync()
+    def _write_profile(self, name: str, state: dict) -> Path:
+        path = self.profile_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"kind": PROFILE_KIND, "version": 1, "name": name,
+                   "saved_at": datetime.now().isoformat(timespec="seconds"), "state": state}
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return path
+
+    def _move_ini_profiles(self, settings: QSettings) -> None:
+        """Profiles from before they were files (``zurich/profiles`` in VNA-RA.ini) are
+        written to the save folder once; the INI entry is dropped only if all were written."""
+        raw = settings.value("zurich/profiles")
+        if raw is None:
+            return
+        try:
+            old = dict(json.loads(raw or "{}"))
+        except (TypeError, ValueError) as exc:
+            log.warning("Ignoring old Zurich profiles in the settings file: %s", exc)
+            return
+        try:
+            for name, state in old.items():
+                if isinstance(state, dict) and not self.profile_path(name).exists():
+                    self._write_profile(name, state)
+        except OSError as exc:
+            log.warning("Could not move profiles to %s: %s", self.profiles_dir(), exc)
+            return
+        settings.remove("zurich/profiles")
+        if old:
+            self._log(0, f"Moved {len(old)} profile(s) to {self.profiles_dir()}")
 
     def save_profile(self, name: str | None = None) -> str | None:
         """Save every setting on the tab under ``name`` (the original's Defaults → Save)."""
@@ -1396,19 +1462,27 @@ class ZurichPanel(QWidget):
         if not name:
             self._log(0, "Type a name for the profile first.")
             return None
-        self.profiles[name] = self.get_state()
-        self._store_profiles()
-        self._refresh_profile_combo(name)
+        try:
+            path = self._write_profile(name, self.get_state())
+        except OSError as exc:
+            self._warn("Profile not saved", f"Could not write {self.profile_path(name)}: {exc}")
+            return None
+        self.refresh_profiles(name)
         self.profile_name_edit.clear()
-        self._log(0, f"Profile saved: {name}")
+        self._log(0, f"Profile saved: {path}")
         return name
 
     def load_profile(self, name: str | None = None) -> bool:
         name = name if name is not None else self.profile_combo.currentText()
-        if self.is_running or name not in self.profiles:
+        if self.is_running:
             return False
+        self.refresh_profiles(name)  # the file may have been changed or removed outside
+        if name not in self.profiles:
+            return False
+        folder = self.profiles_dir()
         self.apply_state(self.profiles[name])
-        self._log(0, f"Profile loaded: {name}")
+        self.refresh_profiles(name)  # the profile may point the save folder elsewhere
+        self._log(0, f"Profile loaded: {name} (from {folder})")
         return True
 
     def delete_profile(self, name: str | None = None, confirm: bool = True) -> bool:
@@ -1418,9 +1492,12 @@ class ZurichPanel(QWidget):
         if confirm and QMessageBox.question(self, "Delete profile",
                                             f"Delete the profile '{name}'?") != QMessageBox.Yes:
             return False
-        del self.profiles[name]
-        self._store_profiles()
-        self._refresh_profile_combo()
+        try:
+            self.profile_path(name).unlink(missing_ok=True)
+        except OSError as exc:
+            self._warn("Profile not deleted", f"Could not delete {self.profile_path(name)}: {exc}")
+            return False
+        self.refresh_profiles()
         self._log(0, f"Profile deleted: {name}")
         return True
 

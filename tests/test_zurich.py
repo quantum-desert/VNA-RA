@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import json
 import math
 import threading
 from pathlib import Path
@@ -1020,6 +1021,10 @@ def test_profiles_save_load_delete_and_persist(qtbot, tmp_path, warnings, monkey
     z.profile_name_edit.setText("cooldown A")
     qtbot.mouseClick(z.profile_save_button, Qt.LeftButton)
     assert z.profile_combo.currentText() == "cooldown_A"
+    path = tmp_path / "UHF_data" / "Profiles" / "cooldown_A.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["name"] == "cooldown_A" and saved["state"]["dwell_s"] == 77
+    assert QSettings(str(ini), QSettings.IniFormat).value("zurich/profiles") is None
     z.set_mode("single")
     z.dwell_box.setValue(5)
     z.routes[1].file_text_edit.setText("")
@@ -1039,7 +1044,53 @@ def test_profiles_save_load_delete_and_persist(qtbot, tmp_path, warnings, monkey
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
     qtbot.mouseClick(z2.profile_delete_button, Qt.LeftButton)
     assert z2.profiles == {} and z2.profile_combo.count() == 0
+    assert not path.exists()
     w2.shutdown()
+
+
+@pytest.mark.gui
+def test_profile_list_follows_the_save_folder(qtbot, tmp_path):
+    w = MainWindow(simulate=True, data_dir=tmp_path / "VNA_data", monitor_temperatures=False,
+                   settings=None)
+    qtbot.addWidget(w)
+    z = w.zurich_panel
+    z.data_dir_edit.setText(str(tmp_path / "runA"))
+    assert z.save_profile("a") == "a"
+    assert (tmp_path / "runA" / "Profiles" / "a.json").is_file()
+    z.data_dir_edit.setText(str(tmp_path / "runB"))
+    qtbot.waitUntil(lambda: z.profile_combo.count() == 0, timeout=3000)
+    assert "runB" in z.profile_folder_label.text()
+    # a profile file copied in by hand is picked up
+    (tmp_path / "runB" / "Profiles").mkdir(parents=True)
+    (tmp_path / "runB" / "Profiles" / "copied.json").write_bytes(
+        (tmp_path / "runA" / "Profiles" / "a.json").read_bytes())
+    (tmp_path / "runB" / "Profiles" / "broken.json").write_text("{not json", encoding="utf-8")
+    z.refresh_profiles()
+    assert list(z.profiles) == ["copied"]
+    # loading it points the save folder back at runA, and the list follows
+    assert z.load_profile("copied")
+    assert z.data_dir_edit.text() == str(tmp_path / "runA")
+    assert list(z.profiles) == ["a"]
+    w.shutdown()
+
+
+@pytest.mark.gui
+def test_old_ini_profiles_move_to_the_save_folder(qtbot, tmp_path):
+    ini = tmp_path / "s.ini"
+    settings = QSettings(str(ini), QSettings.IniFormat)
+    settings.setValue("zurich/state", json.dumps({"data_dir": str(tmp_path / "data")}))
+    settings.setValue("zurich/profiles", json.dumps({"old": {"dwell_s": 12, "mode": "kinetics"}}))
+    settings.sync()
+    w = MainWindow(simulate=True, data_dir=tmp_path / "VNA_data", monitor_temperatures=False,
+                   settings=QSettings(str(ini), QSettings.IniFormat))
+    qtbot.addWidget(w)
+    z = w.zurich_panel
+    path = tmp_path / "data" / "Profiles" / "old.json"
+    assert json.loads(path.read_text(encoding="utf-8"))["state"]["dwell_s"] == 12
+    assert list(z.profiles) == ["old"]
+    assert QSettings(str(ini), QSettings.IniFormat).value("zurich/profiles") is None
+    assert z.load_profile("old") and z.dwell_box.value() == 12
+    w.shutdown()
 
 
 @pytest.mark.gui
