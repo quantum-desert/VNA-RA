@@ -658,7 +658,7 @@ def panel_ready(qtbot, w):
 
 @pytest.mark.gui
 def test_tabs_and_defaults(window, tmp_path):
-    assert window.instrument_tabs.count() == 2
+    assert window.instrument_tabs.count() == 3
     z = window.zurich_panel
     assert z.data_dir_edit.text() == str(tmp_path / "UHF_data")
     assert not z.start_button.isEnabled() and z.connect_button.isEnabled()

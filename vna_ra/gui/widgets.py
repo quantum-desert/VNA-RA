@@ -56,6 +56,12 @@ class Lamp(QWidget):
     def color(self) -> QColor:
         return self._on_color if self._on else self._off_color
 
+    def set_text(self, text: str) -> None:
+        self._label.setText(text)
+
+    def text(self) -> str:
+        return self._label.text()
+
     def set_colors(self, on_color: str, off_color: str | None = None) -> None:
         self._on_color = QColor(on_color)
         if off_color:

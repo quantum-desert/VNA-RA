@@ -211,6 +211,84 @@ Differences from the stand-alone app:
 * **PNG look.** The per-segment plots are drawn with pyqtgraph instead of matplotlib, so no extra package is
   needed; the content and names are the original's.
 
+## Zurich UHF PID/PLL tab
+
+Long recordings (hours to weeks) of a PID/PLL running on the UHF. Set the loop up in LabOne as usual, then:
+
+1. **Connect** (own LabOne session; the other tabs and LabOne's UI keep working).
+2. **Read from LabOne** loads every setting of the chosen PID (1–4), as on LabOne's PID/PLL tab: mode, auto mode,
+   input and demodulator, setpoint, phase unwrap, filter bandwidth and order, harmonic, output and oscillator,
+   center and limits, P, I, D, D-limit time constant, PID rate, keep integral and stream rate. It also sets
+   *Demodulator* to the one the PID reads and *Rate* to that demodulator's rate. Error, shift, value and the
+   PLL lock are shown live (once a second).
+3. **Start** records until **Stop**, or for *Stop after N days*.
+
+**Apply to LabOne** writes the settings edited here (their labels turn amber) after a confirmation that lists
+every change. Only the edited settings are written, the enable switch last. Each is read back, and a value the
+instrument adjusted is reported in the log. When the app is idle, Apply also writes the rate. During a recording
+the rate is fixed and the recording continues in a new file, so each file's metadata matches its data.
+Numbers take LabOne's notation: `64.10601568M`, `499.6m`, `-25k`, `1e3`.
+
+**Rate (Sa/s).** The UHF streams a demodulator only at 1.8 GHz / 2^k (13.41 Sa/s is 1.8 GHz / 2^27, 1.717 kSa/s
+is 1.8 GHz / 2^20). Type a value or pick one from the list. A value the UHF cannot do, such as 1000, selects the
+nearest supported rate (858.3 Sa/s), opens the list and says so. The list goes from 0.42 Sa/s to 109.9 kSa/s; the
+instrument can go faster, but not into a CSV over USB. *Set this rate on the demodulator at Start* writes it
+(otherwise LabOne's rate is used). The demodulator must be on (LabOne Lock-in tab, Data Transfer *En*).
+
+**Disk.** The *Disk* list (Data card) shows every drive connected to the PC, external ones first, with name,
+bus and free space. "External" is the bus the disk is on (USB, FireWire, SD), because Windows reports most USB
+hard disks as fixed drives. Picking a disk puts the save folder on it as `<disk>\<folder name>`, for example
+`E:\UHF_PLL_data`; the folder can still be typed or browsed. Under the folder, the tab shows the free space and
+how many days of data it holds at the chosen rate. A disk plugged in later appears within 10 s, or press ⟳.
+
+The disk is remembered by its volume serial number. If Windows gives it another letter next time (`E:` → `G:`),
+the save folder moves with it and the log says so. A save folder on a disk that is not connected is shown as
+*not connected*, and Start checks the folder can be written to before it begins.
+
+*If the disk is unplugged or fails, continue in* (on by default) is for long runs on an external disk. It
+defaults to the tab's folder on the PC's own disk. If writing stops working (unplugged, full or failing), the
+recording continues there in a run folder of the same name. The next part number is used and nothing is lost
+at the switch. A non-blocking warning appears, and the status reads *Recording (fallback disk)*. Files written
+before the failure stay on the external disk. The recording does not move back when the disk returns; with the
+option off, the run stops instead.
+
+**Files.** Each run gets a folder `<Save folder>\PLL_<yyyymmdd-HHMMSS>[_<file text>]` with:
+
+* `<run>_PLL_Demod<n>_part00001.csv`, `_part00002.csv` …: the data. A new part starts when the current one
+  covers *New file every* hours or holds *or every (rows)* rows (default 1 h / 1,000,000 rows, so each file
+  still opens in Excel). A new part also starts when the rate is changed in LabOne, after a reconnection, after
+  *Apply* and on *New file now*. Every part starts with the `# Metadata` rows (why it started, the demodulator
+  and every PID setting at that moment, the PLL lock, Bluefors temperatures, the run's counters) and its own
+  column header.
+* `<run>_PLL_Demod<n>_log.txt`: everything the recording logged (gaps, lock changes, reconnections, new files).
+* `<run>_PLL_Demod<n>_temperatures.csv`: Bluefors temperatures every *N* s (if logging is on).
+
+Columns (one row per demodulator sample):
+
+| Column | Meaning |
+|---|---|
+| `Time_s` | seconds since the run's first sample, from the instrument clock (continues across files) |
+| `Frequency_Hz` | demodulator / oscillator frequency, which the PLL drives |
+| `Amplitude_R_Vrms` | R = √(X² + Y²) |
+| `Theta_deg` | atan2(Y, X), the phase the PLL locks |
+| `X_Vrms`, `Y_Vrms` | demodulator X and Y |
+| `Shift_Hz` | Frequency − PID center (blank if the PID does not drive this demodulator's oscillator) |
+| `AuxIn1_V`, `AuxIn2_V`, `DIO`, `Trigger` | the rest of the LabOne demodulator sample |
+| `Osc_Phase_rad` | the sample's oscillator phase (not the demodulated phase) |
+| `Timestamp_ticks` | instrument timestamp in clock-base ticks (1.8 GHz) |
+| `Unix_time_s` | PC time of the sample |
+| `Missing_before` | samples lost just before this row (from the timestamps) |
+| `PLL_locked` | 1 / 0, read about once a second (blank if the PID is not in PLL mode) |
+
+**For month-long runs.** Every file is flushed after each poll (twice a second) and synced to disk every
+10 s, so a crash or power cut loses at most a few seconds. Samples lost between the instrument and the PC
+are counted from the timestamps and logged, and so is LabOne's own data-loss flag. A lost connection to the
+data server is retried until Stop (1 s, 2 s, 5 s … then every minute), and the data continues in a new file.
+The run stops cleanly if the data disk has less than 2 GB free, with a warning below 4 GB; the free space and
+how many days it holds are logged at the start. *Keep the PC awake while recording* (on by default) stops
+Windows from sleeping. The size estimate under *Rate* is about 190 bytes per row: about 9 MB/h at 13.41 Sa/s
+and 1.2 GB/h (28 GB/day) at 1.717 kSa/s.
+
 ## CSV format
 
 One file per sweep. Every selected S-parameter gets four columns:
@@ -265,6 +343,7 @@ vna_ra/
   instrument.py    ZNB SCPI driver + PyVISA transport
   simulator.py     in-process ZNB simulator (used by "vna.bat sim" and the tests)
   bluefors.py      Bluefors web-API client (T, R, X for channels 1, 2, 5, 6)
+  disks.py         connected drives: name, bus (USB = external), free space, volume serial
   data.py          ASCII parsing, S-parameter math, filename + CSV writer/reader
   controller.py    sweep state machine (IDLE → START_SWEEP → WAIT_SWEEP_DONE → READ_SAVE → STOPPED)
   gui/             PySide6 + pyqtgraph user interface (sweeps run on a worker QThread)
@@ -272,10 +351,12 @@ vna_ra/
     temperature.py flange-temperature plot + background Bluefors poller
     widgets.py     auto-unit frequency fields, points field with scientific notation
     zurich_panel.py the Zurich UHF tab (segment tables, run controls, plots)
+    pll_panel.py   the Zurich UHF PID/PLL tab (PID read / apply, recording, live plot)
     assets/        logo (SVG, PNG, ICO)
   zurich/          Zurich UHF lock-in (no GUI code)
     driver.py      LabOne driver (zhinst-core), from the stand-alone app
     engine.py      segments, power lists, run modes, CSV writer, one thread per route
+    pll.py         demod rates, PID read / apply, rolling-CSV PID/PLL recorder
     simulator.py   in-process LabOne + UHF stand-in (simulate mode and the tests)
     units.py       dBm ↔ Vpk, power steps, file names
 tests/             pytest suite (pytest-qt for the GUI, runs headless)

@@ -250,6 +250,40 @@ class ZurichUHF:
         self._require_connection()
         self.daq.setDouble(path, float(value))
 
+    def set_int(self, path, value):
+        self._require_connection()
+        self.daq.setInt(path, int(value))
+
+    def get_string(self, path):
+        self._require_connection()
+        return str(self.daq.getString(path)).strip()
+
+    def node(self, path):
+        """Absolute node path on the connected device: ``node("demods/3/rate")``."""
+        return self._node(path)
+
+    def sync(self):
+        """Wait until every setting written so far has reached the device."""
+        self._require_connection()
+        try:
+            self.daq.sync()
+        except AttributeError:
+            pass
+
+    def subscribe(self, path):
+        self._require_connection()
+        self.daq.subscribe(path)
+
+    def unsubscribe(self, path):
+        if self.daq is not None:
+            self.daq.unsubscribe(path)
+
+    def poll(self, recording_time_s, timeout_ms):
+        """Everything streamed by the subscribed nodes since the last poll, keyed by the
+        lower-case node path (``flat`` dictionary)."""
+        self._require_connection()
+        return self.daq.poll(float(recording_time_s), int(timeout_ms), 0, True)
+
     def node_exists(self, path):
         self._require_connection()
         try:

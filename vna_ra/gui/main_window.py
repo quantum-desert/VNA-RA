@@ -31,6 +31,7 @@ from .alarm import AlarmOverlay
 from .sparams import SParamPanels, SParamSelector
 from .temperature import TemperaturePanel
 from .widgets import Card, CountBox, FrequencyBox, Lamp, Metric, number_box
+from .pll_panel import PllPanel
 from .zurich_panel import CoreFactory, ZurichPanel, default_core_factory
 from .worker import SweepWorker
 
@@ -65,7 +66,7 @@ class QtLogHandler(logging.Handler):
         self.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", "%H:%M:%S"))
 
     #: Loggers whose records belong to the Zurich tab's own log, not the VNA messages.
-    EXCLUDE = ("vna_ra.zurich", "vna_ra.gui.zurich_panel")
+    EXCLUDE = ("vna_ra.zurich", "vna_ra.gui.zurich_panel", "vna_ra.gui.pll_panel")
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.name.startswith(self.EXCLUDE):
@@ -121,6 +122,7 @@ class MainWindow(QMainWindow):
                                        ("data/dir", data_dir)) if given is not None}
             persist.restore(self, settings, skip)
             self.zurich_panel.restore_state(settings)
+            self.pll_panel.restore_state(settings)
             self.zurich_panel.bluefors_edit.setText(self.bluefors_edit.text())
             self.panels.set_params(self.sparam_selector.selected())
             self._bf_source = (self.bluefors_edit.text().strip() or config.BLUEFORS_BASE_URL,
@@ -150,6 +152,11 @@ class MainWindow(QMainWindow):
                                             *self._bf_source),
                                         temperature_source=self.temperature_panel)
         self.instrument_tabs.addTab(self.zurich_panel, "Zurich UHF  ·  lock-in")
+        self.pll_panel = PllPanel(simulate=simulate, data_dir=data_dir.parent / "UHF_PLL_data",
+                                  core_factory=self.zurich_core_factory,
+                                  bluefors_factory=lambda: self.bluefors_factory(
+                                      *self._bf_source))
+        self.instrument_tabs.addTab(self.pll_panel, "Zurich UHF  ·  PID/PLL")
         self.setCentralWidget(self.instrument_tabs)
         self.simulate_check.toggled.connect(self._on_bluefors_source_changed)
         self.bluefors_edit.editingFinished.connect(self._on_bluefors_source_changed)
@@ -884,6 +891,7 @@ class MainWindow(QMainWindow):
         if self.settings is not None:
             persist.save(self, self.settings)
             self.zurich_panel.save_state(self.settings)
+            self.pll_panel.save_state(self.settings)
             self.settings.sync()
 
     def shutdown(self, timeout_ms: int = 120_000) -> None:
@@ -896,11 +904,12 @@ class MainWindow(QMainWindow):
             self._on_thread_finished()
         self.disconnect_instrument()
         self.zurich_panel.shutdown()
+        self.pll_panel.shutdown()
         self.temperature_panel.shutdown()
         logging.getLogger("vna_ra").removeHandler(self._log_handler)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
-        if self.is_running or self.zurich_panel.is_running:
+        if self.is_running or self.zurich_panel.is_running or self.pll_panel.is_running:
             answer = QMessageBox.question(
                 self, "Run in progress",
                 "A run is in progress. Stop it and quit?\n"
